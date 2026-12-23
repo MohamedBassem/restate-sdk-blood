@@ -43,6 +43,7 @@ jobs:
           cargo test --locked --manifest-path core/Cargo.toml
       - run: blood pkg fetch
       - run: ./scripts/build-core.sh
+      - run: python3 scripts/forward.py --check
       - run: blood test pkg/restate
       - name: Build the examples and the end-to-end suite
         run: for p in examples/greeter examples/signup e2e; do blood build "$p" -o "target/$(basename "$p")"; done

@@ -67,31 +67,39 @@ A handler's context type says how it runs and what it may do. Anything else does
 | `@derive(restate.Workflow)` | `run`, once per key | `WorkflowContext` | key, state, promises |
 | | the others | `SharedWorkflowContext` | key, read-only state, promises |
 
-The last four wrap a plain `Context` as `ctx.base`. State and promises are on `ctx` itself, and everything else goes through `base`:
+Every context offers the same durable calls directly. For example, an object can update its state, sleep, then call another object.
 
 ```blood
-fn remind(mut ctx: restate.ObjectContext) fails { restate.Error } {
+fn remind(mut ctx: restate.ObjectContext, counter_key: str) needs { restate.Runtime } fails { restate.Error } {
     ctx.set("reminded", true)?
-    ctx.base.sleep(std.time.seconds(60))?
-    let _ = Counter.Client.add(mut ctx.base, ctx.key(), 1)?
+    ctx.sleep(std.time.seconds(60))?
+    let _ = ctx.invoke(Counter.Request.add(counter_key, 1))?
 }
 ```
 
-A helper function that takes `mut ctx: restate.Context` therefore works from every handler.
-
 A handler takes its context and at most one input. Inputs and outputs travel as JSON, so your structs need `@derive(std.Json)`. `@restate.name(is: "...")` sets the public name of a service or handler. The derive refuses names that Restate wouldn't accept.
 
-For a service `T`, the derive writes:
+### Call another handler
 
-| Generated | What it does |
-| --- | --- |
-| `T.Bind` | the layer that adds `T` to the endpoint |
-| `T.Client.op(mut ctx, input)` | calls a handler and waits |
-| `T.Start.op(mut ctx, input)` | calls a handler and returns a `Call` to wait on later |
-| `T.Send.op(mut ctx, input)` | sends a one-way message |
-| `T.Target.op()` | names a handler, for `ctx.send_after`, idempotency keys, scopes and attaching |
+The derive generates `T.Bind` to register the service and `T.Request.op(...)` to build a typed request for each handler. Objects and workflows take the key first. Omit the input for handlers that take none. Building a request encodes the input. The context decides when to send it.
 
-Here `ctx` is a plain `Context`. Objects and workflows take the key before the input, as in `Counter.Client.add(mut ctx, "ann", 1)?`.
+```blood
+let count = ctx.invoke(Counter.Request.add("ann", 1))?
+let call = ctx.start(Counter.Request.get("bob"))?
+let sent = ctx.send(Counter.Request.add("carol", 1))?
+let response = call.response
+let bob = ctx.wait(move response)?
+```
+
+- `invoke` waits and returns the handler's result. It also works for handlers that return nothing.
+- `start` returns a `Call` so you can wait later. Use `wait_unit` for a handler that returns nothing.
+- `send` returns an `Invocation` for a one-way message. Use `ctx.id_of(sent)?` to get its invocation id.
+
+Requests support `with_header`, `with_idempotency_key`, `with_scope` and `with_limit_key`. For example, `ctx.invoke(Counter.Request.add("ann", 1).with_idempotency_key("order-7"))?` deduplicates calls with that key.
+
+For a plain `Context`, the generated `T.Client.op(mut ctx, ...)`, `T.Start.op(mut ctx, ...)` and `T.Send.op(mut ctx, ...)` shortcuts still work. Use `T.Target.op(...)` when you need just the address, for example to attach to an invocation or schedule a message with `send_after`.
+
+**Migrating existing handlers** — Drop `.base` from durable calls. Replace `T.Client.op(mut ctx.base, ...)` with `ctx.invoke(T.Request.op(...))` and use the corresponding `start` or `send` for asynchronous calls. The wrapped context is private, so helpers that took `mut ctx.base` should accept the handler's own context type. The old `ctx.send(target, input)` is now `ctx.send_target(target, input)`.
 
 ### Settings
 
@@ -131,7 +139,9 @@ A time is a number and `ms`, `s`, `m`, `h` or `d`. Mistakes are compile errors. 
 | --- | --- |
 | Side effects | `run`, `run_result`, `run_result_with` |
 | Time | `sleep`, `timer` |
-| Other handlers | `call`, `start_call`, `send`, `send_after`, `cancel`, `id_of` |
+| Typed requests | `invoke`, `start`, `send` |
+| Calls by target | `call`, `start_call`, `send_target`, `send_after` |
+| Invocation ids and cancellation | `id_of`, `cancel` |
 | Running invocations | `attach`, `attach_target`, `peek_output`, `peek_output_target` |
 | Outside events | `awakeable`, `resolve_awakeable`, `reject_awakeable` |
 | Messages to a running handler | `signal`, `resolve_signal`, `reject_signal` |
@@ -139,7 +149,7 @@ A time is a number and `ms`, `s`, `m`, `h` or `d`. Mistakes are compile errors. 
 | Waiting for several | `wait_any`, `wait_any_ok`, `wait_all`, `wait_all_ok` |
 | Repeatable randomness | `random_u64`, `random_uuid` |
 
-These are on `Context`. The keyed contexts add:
+All five contexts support these operations. Keyed contexts also offer the following methods.
 
 | For | Use |
 | --- | --- |
@@ -177,7 +187,7 @@ let earlier = ctx.peek_output_target<str>(Payments.Target.charge().with_idempote
 When you catch errors to compensate, match `Terminal` and pass the rest on. If you swallow `AttemptEnded`, your compensation runs on every suspension.
 
 ```blood
-try { Payments.Client.charge(mut ctx, order)? } catch {
+try { ctx.invoke(Payments.Request.charge(order))? } catch {
     restate.Error.Terminal { message, .. } => refund(mut ctx, message)?,
     _ => ?,
 }
@@ -197,6 +207,7 @@ To accept requests only from your own Restate server, pass its public key with `
 
 ```sh
 cargo test --manifest-path core/Cargo.toml    # the C interface
+python3 scripts/forward.py --check             # generated context methods
 blood test pkg/restate                        # manifest, names, derive
 ./scripts/refused.py                          # code that must not compile
 blood build e2e -o target/e2e && ./scripts/e2e.py
@@ -212,6 +223,8 @@ CI runs all of this on Linux x86-64.
 `core/` compiles to a static library. It keeps each invocation's state machine behind a `u64` handle and does no I/O.
 
 In `pkg/restate`, `server.blood` gives each connection a task that owns the socket. Each running attempt gets a worker task, which talks to the connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its worker until Restate answers or suspends the attempt, so handlers read as straight-line code.
+
+After changing the public methods of `Context` in `context.blood`, run `python3 scripts/forward.py` to regenerate `forward.blood`. The generated methods delegate to the same context and keep state and promise access specific to each handler kind.
 
 `T.Bind` is an ordinary Blood layer that implements `restate.Dispatch` and also needs one. It answers for `T` and passes everything else to the layer below, which is how several services share an endpoint.
 

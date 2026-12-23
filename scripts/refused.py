@@ -48,7 +48,37 @@ def annotated(on_service="", on_run="", on_other=""):
             f"    {on_other}\n    fn b(mut ctx: restate.SharedWorkflowContext) fails {{ restate.Error }};\n}}\n")
 
 
+PROBE = """@derive(restate.Service)
+pub shareable service Probe {
+    fn double(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error };
+    fn ping(mut ctx: restate.Context) fails { restate.Error };
+}
+"""
+
+
+def client(context, body):
+    return f"fn use_{context}(mut ctx: restate.{context}) needs {{ restate.Runtime }} fails {{ restate.Error }} {{ {body} }}\n"
+
+
+# Check positive cases in a clean compilation, separately from the rejected calls.
+CLIENTS = PROBE + "".join(client(context, """
+    let _ = ctx.invocation_id()
+    ctx.sleep(std.time.millis(1))?
+    let n: i64 = ctx.invoke(Probe.Request.double(1))?
+    let c: restate.Call<i64> = ctx.start(Probe.Request.double(n))?
+    let response = c.response
+    let _ = ctx.wait(move response)?
+    ctx.invoke(Probe.Request.ping())?
+    let sent: restate.Invocation = ctx.send(Probe.Request.ping())?
+    let _ = ctx.id_of(sent)?
+""") for context in ["Context", *OFFERS])
+
+
 SERVICES = [  # (source, what the refusal must say, or None if it must compile)
+    (CLIENTS, None),
+    (PROBE + client("Context", 'let _ = Probe.Request.double("wrong")'), "type_mismatch"),
+    (PROBE + client("WorkflowContext", "let n: str = ctx.invoke(Probe.Request.double(1))?"), "type_mismatch"),
+    (PROBE + client("ObjectContext", "ctx.base.sleep(std.time.millis(1))?"), "sealed_field_write"),
     (service("Service", ("a", "Context")), None),
     (service("Object", ("a", "ObjectContext"), ("b", "SharedObjectContext")), None),
     (service("Workflow", ("run", "WorkflowContext"), ("b", "SharedWorkflowContext")), None),

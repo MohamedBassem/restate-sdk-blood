@@ -176,12 +176,15 @@ priv fn decode<T: std.Json>(bytes: [u8]) -> T fails { Error } {
     }
 }
 
-priv fn decode_outcome<T: std.Json>(move got: Outcome) -> T fails { Error } {
+priv fn decode_with<O, D: ReplyDecoder<O>>(decoder: D, move got: Outcome) -> O fails { Error } {
     match move got {
-        .Success { bytes } if bytes.len() > 0 => decode<T>(bytes)?,
-        // Empty decodes as `null`, which suits `Option<T>`.
-        _ => decode<T>(b"null")?,
+        .Success { bytes } => decoder.decode_reply(bytes)?,
+        _ => decoder.decode_reply([])?,
     }
+}
+
+priv fn decode_outcome<T: std.Json>(move got: Outcome) -> T fails { Error } {
+    decode_with<T, JsonReply<T>>(JsonReply {}, move got)?
 }
 
 /// `.None` for state that isn't set and for results that aren't there yet.
@@ -362,6 +365,79 @@ priv fn encode_id(invocation_id: str) -> std.bytes.Bytes {
     out
 }
 
+/// A typed, unsent call built by a generated `T.Request` function. Its input is already encoded.
+/// The derive picks the decoder so handlers returning `()` can use the same [[Context.invoke]].
+pub struct Request<O, D = JsonReply<O>> {
+    priv target: Target,
+    priv input: Vec<u8>,
+    priv decoder: D,
+}
+
+/// Builds a JSON request from an encoded payload. Usually called by the derive.
+pub fn Request.from_bytes<O: std.Json>(move target: Target, move input: Vec<u8>) -> Request<O> {
+    Request { target, input, decoder: JsonReply {} }
+}
+
+/// Builds a request for a handler with no output.
+pub fn Request.unit_from_bytes(move target: Target, move input: Vec<u8>) -> Request<(), UnitReply> {
+    Request { target, input, decoder: UnitReply {} }
+}
+
+/// How [[Context.invoke]] reads the result. Blood has no `std.Json` implementation for `()`.
+pub trait ReplyDecoder<O> {
+    fn decode_reply(decoder: Self, bytes: [u8]) -> O from {} fails { Error };
+}
+
+pub struct JsonReply<O> {}
+pub struct UnitReply {}
+
+impl<O: std.Json> ReplyDecoder<O> for JsonReply<O> {
+    fn decode_reply(_decoder: JsonReply<O>, bytes: [u8]) -> O fails { Error } {
+        // Empty decodes as `null`, which suits `Option<T>`.
+        if bytes.len() == 0 { decode<O>(b"null")? } else { decode<O>(bytes)? }
+    }
+}
+
+impl ReplyDecoder<()> for UnitReply {
+    fn decode_reply(_decoder: UnitReply, _bytes: [u8]) fails { Error } {}
+}
+
+pub fn Request.with_header<O, D>(move r: Request<O, D>, name: str, value: str) -> Request<O, D> {
+    r.target = r.target.with_header(name, value)
+    r
+}
+
+pub fn Request.with_idempotency_key<O, D>(move r: Request<O, D>, key: str) -> Request<O, D> {
+    r.target = r.target.with_idempotency_key(key)
+    r
+}
+
+pub fn Request.with_scope<O, D>(move r: Request<O, D>, scope: str) -> Request<O, D> {
+    r.target = r.target.with_scope(scope)
+    r
+}
+
+pub fn Request.with_limit_key<O, D>(move r: Request<O, D>, key: str) -> Request<O, D> {
+    r.target = r.target.with_limit_key(key)
+    r
+}
+
+/// Calls a handler and waits for its typed response, including a successful empty response.
+pub fn Context.invoke<O, D: ReplyDecoder<O>>(mut ctx: Context, request: Request<O, D>) -> O needs { Runtime } fails { Error } {
+    let call = ctx.start(request)?
+    decode_with<O, D>(request.decoder, ctx.consume(call.response.handle)?)?
+}
+
+/// Starts a typed request. Wait on its response later with [[Context.wait]] or [[Context.wait_unit]].
+pub fn Context.start<O, D>(mut ctx: Context, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } {
+    ctx.start_call_raw<O>(request.target, request.input)?
+}
+
+/// Sends a typed request without waiting for its response.
+pub fn Context.send<O, D>(mut ctx: Context, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } {
+    ctx.send_raw(request.target, request.input, std.time.Duration { ns: 0 })?
+}
+
 /// A request in flight, whose callee has an invocation id of its own.
 pub struct Call<O> {
     id: u32,
@@ -397,11 +473,11 @@ pub fn Context.send_raw(mut ctx: Context, target: Target, input: [u8], delay: st
 }
 
 /// Sends a one-way message: the callee runs on its own and nobody waits for it.
-pub fn Context.send<I: std.Json>(mut ctx: Context, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } {
+pub fn Context.send_target<I: std.Json>(mut ctx: Context, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } {
     ctx.send_raw(target, std.json.encode<I>(input), std.time.Duration { ns: 0 })?
 }
 
-/// [[Context.send]], delivered after `delay`.
+/// [[Context.send_target]], delivered after `delay`.
 pub fn Context.send_after<I: std.Json>(mut ctx: Context, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
     ctx.send_raw(target, std.json.encode<I>(input), delay)?
 }

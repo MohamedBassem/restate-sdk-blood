@@ -81,6 +81,8 @@ pub shareable service Tuned {
 
 @derive(restate.Object)
 pub shareable service Store {
+    fn forward(mut ctx: restate.ObjectContext, other: str) -> i64 fails { restate.Error };
+    fn read_other(mut ctx: restate.SharedObjectContext, other: str) -> i64 fails { restate.Error };
     fn add(mut ctx: restate.ObjectContext, n: i64) -> i64 fails { restate.Error };
     fn put(mut ctx: restate.ObjectContext, v: str) fails { restate.Error };
     fn get(mut ctx: restate.SharedObjectContext) -> Option<str> fails { restate.Error };
@@ -224,7 +226,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         ctx.wait_any([slow.handle(), fast.handle()])?
     }
     fn catches(mut ctx: restate.Context) -> str fails { restate.Error } {
-        let got = try Suite.Client.terminal(mut ctx)
+        let got = try ctx.invoke(Suite.Request.terminal())
         match got {
             .Ok(v) => v,
             .Err(restate.Error.Terminal { code, message }) => "${code} ${message}",
@@ -233,7 +235,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     }
     fn call_unit(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error } {
         let _ = Store.Client.add(mut ctx, key, 7)?
-        Store.Client.wipe(mut ctx, key)?
+        ctx.invoke(Store.Request.wipe(key))?
         Store.Client.count(mut ctx, key)?
     }
     fn send_later(mut ctx: restate.Context, key: str) -> str fails { restate.Error } {
@@ -325,17 +327,17 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     }
     fn nap_or_fail(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } { e2e.nap_or_fail(mut ctx, ms)? }
     fn attach_workflow(mut ctx: restate.Context, key: str) -> Vec<Option<str>> fails { restate.Error } {
-        let _ = Approval.Send.run(mut ctx, key)?
+        let _ = ctx.send(Approval.Request.run(key))?
         let run = Approval.Target.run(key)
         let early = ctx.peek_output_target<str>(run)?
-        Approval.Client.approve(mut ctx, key, "bob")?
+        ctx.invoke(Approval.Request.approve(key, "bob"))?
         let result = ctx.attach_target<str>(run)?
         let got = ctx.wait(move result)?
         [early, .Some(got), ctx.peek_output_target<str>(restate.Target.workflow("Approval", key))?]
     }
     fn attach_idempotent(mut ctx: restate.Context, key: str) -> Vec<Option<str>> fails { restate.Error } {
         let target = Suite.Target.nap().with_idempotency_key(key)
-        let id = ctx.id_of(ctx.send<i64>(target, 700)?)?
+        let id = ctx.id_of(ctx.send_target<i64>(target, 700)?)?
         let early = ctx.peek_output<str>(id)?
         let result = ctx.attach_target<str>(target)?
         let got = ctx.wait(move result)?
@@ -369,23 +371,22 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         fail restate.Error.Terminal { code: 409u16, message: "taken", metadata: [("by", "ann"), ("since", "monday")] }
     }
     fn metadata(mut ctx: restate.Context) -> Vec<str> fails { restate.Error } {
-        let got = try { Suite.Client.declines(mut ctx)?; "fine" }
+        let got = try { ctx.invoke(Suite.Request.declines())?; "fine" }
         let out: Vec<str> = []
         note(move got, mut out)?
         declined_run(mut ctx, mut out)?
         out
     }
     fn scoped(mut ctx: restate.Context, scope: str) -> Vec<Option<str>> fails { restate.Error } {
-        let target = Suite.Target.scope_is().with_scope(scope).with_limit_key("gold")
-        let response = ctx.start_call_raw<Vec<Option<str>>>(target, [])?.response
-        ctx.wait(move response)?
+        let request = Suite.Request.scope_is().with_scope(scope).with_limit_key("gold")
+        ctx.invoke(request)?
     }
     fn scope_is(mut ctx: restate.Context) -> Vec<Option<str>> fails { restate.Error } { [ctx.scope(), ctx.limit_key()] }
     fn health(mut _ctx: restate.Context) -> str fails { restate.Error } { "healthy" }
     fn discover(mut _ctx: restate.Context) -> str fails { restate.Error } { "discovered" }
     fn rest(mut ctx: restate.Context) fails { restate.Error } { ctx.sleep(std.time.millis(400))? }
     fn peek_nothing(mut ctx: restate.Context) -> Vec<bool> fails { restate.Error } {
-        let c = Suite.Start.rest(mut ctx)?
+        let c = ctx.start(Suite.Request.rest())?
         let id = ctx.id_of(c.invocation())?
         let early = ctx.peek_output<Option<bool>>(id)? is .None
         let response = c.response
@@ -404,6 +405,24 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
 }
 
 layer Store.Live: Store needs { restate.Runtime } {
+    fn forward(mut ctx: restate.ObjectContext, other: str) -> i64 fails { restate.Error } {
+        let delta = ctx.run<i64>("delta") { 2i64 }?
+        let request = Store.Request.add(other, delta).with_idempotency_key(ctx.invocation_id())
+        let first = ctx.invoke(request)?
+        ctx.set("n", first)?
+        ctx.sleep(std.time.millis(700))?
+        let _ = ctx.invoke(request)?
+        let sent = ctx.send(Store.Request.put(other, ctx.key()))?
+        let id = ctx.id_of(sent)?
+        let done = ctx.attach<()>(id)?
+        ctx.wait_unit(move done)?
+        ctx.invoke(Store.Request.count(other))?
+    }
+    fn read_other(mut ctx: restate.SharedObjectContext, other: str) -> i64 fails { restate.Error } {
+        let call = ctx.start(Store.Request.count(other))?
+        let response = call.response
+        ctx.wait(move response)?
+    }
     fn add(mut ctx: restate.ObjectContext, n: i64) -> i64 fails { restate.Error } {
         let next = (ctx.get<i64>("n")? ?? 0) + n
         ctx.set("n", next)?
@@ -423,7 +442,7 @@ layer Approval.Live: Approval needs { restate.Runtime } {
         ctx.set("asked", ctx.key())?
         ctx.clear("draft")?
         let by = ctx.promise<str>("by")?
-        "approved by ${ctx.base.wait(move by)?}"
+        "approved by ${ctx.wait(move by)?}"
     }
     fn approve(mut ctx: restate.SharedWorkflowContext, by: str) fails { restate.Error } { ctx.resolve_promise("by", by)? }
     fn refuse(mut ctx: restate.SharedWorkflowContext, why: str) fails { restate.Error } { ctx.reject_promise("by", why)? }

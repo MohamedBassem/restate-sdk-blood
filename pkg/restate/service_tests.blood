@@ -61,6 +61,17 @@ test "derived targets carry the public names" {
     assert t.key == .Some("k1") && t.idempotency_key == .Some("once") && t.headers.len() == 1
 }
 
+test "requests preserve public names, key, input and response type" {
+    let add: Request<u64> = Cart.Request.add("k1", "item").with_idempotency_key("once").with_header("x-test", "value")
+    assert add.target.service == "store.Cart" && add.target.key == .Some("k1")
+    assert add.target.idempotency_key == .Some("once") && add.target.headers[0].value == "value"
+    assert std.text.from_utf8_lossy(add.input) == "\"item\""
+    let count = Cart.Request.count("k1")
+    assert count.target.handler == "itemCount" && count.input.len() == 0
+    let run: Request<(), UnitReply> = Order.Request.run("k2")
+    assert run.target.is_run && run.target.key == .Some("k2") && run.input.len() == 0
+}
+
 test "only some targets name an invocation that already started" {
     assert (try Order.Target.run("k").encode_started()) is .Ok(_)
     assert (try Order.Target.status("k").encode_started()) is .Err(Error.Terminal { .. })

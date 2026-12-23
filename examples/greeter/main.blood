@@ -10,7 +10,7 @@ pub shareable service Greeter {
 layer Greeter.Live: Greeter needs { restate.Runtime } {
     fn greet(mut ctx: restate.Context, name: str) -> str fails { restate.Error } {
         if name.is_empty() { fail restate.Error.terminal("whom should I greet?") }
-        let times = Counter.Client.add(mut ctx, name, 1)?
+        let times = ctx.invoke(Counter.Request.add(name, 1))?
         "Hello, ${name}! That makes ${times}."
     }
 }

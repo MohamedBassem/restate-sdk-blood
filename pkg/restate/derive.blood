@@ -13,6 +13,7 @@
 /// JSON, so their types need `std.Json`. The derive writes, for a service `T`:
 ///
 /// - `layer T.Bind`: adds it to the [[Dispatch]] chain that [[serve]] runs.
+/// - `T.Request.op(input)`: builds a typed [[Request]] for any context to invoke, start or send.
 /// - `T.Client.op(mut ctx, input)`: calls a handler and waits.
 /// - `T.Start.op(mut ctx, input)`: calls a handler and returns a [[Call]] to wait on later.
 /// - `T.Send.op(mut ctx, input)`: sends a one-way message.
@@ -47,11 +48,12 @@ pub trait retry {}
 /// Derives a stateless service, whose handlers take a [[Context]].
 @deriver(
     derive_service,
-    outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
+    outputs: ["layer {T}.Bind", "fn {T}.Request.{op}", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
         name, options, retry, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
         restate.derived.service, restate.derived.handler, restate.derived.setting, restate.derived.matches, restate.derived.input,
         restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target, restate.derived.run_target,
+        Request, JsonReply, UnitReply, restate.Request.from_bytes, restate.Request.unit_from_bytes,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
     ],
 )
@@ -61,11 +63,12 @@ pub trait Service {}
 /// others with a [[SharedObjectContext]].
 @deriver(
     derive_object,
-    outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
+    outputs: ["layer {T}.Bind", "fn {T}.Request.{op}", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
         name, options, retry, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
         restate.derived.service, restate.derived.handler, restate.derived.setting, restate.derived.matches, restate.derived.input,
         restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target, restate.derived.run_target,
+        Request, JsonReply, UnitReply, restate.Request.from_bytes, restate.Request.unit_from_bytes,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
     ],
 )
@@ -75,11 +78,12 @@ pub trait Object {}
 /// handler takes a [[SharedWorkflowContext]].
 @deriver(
     derive_workflow,
-    outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
+    outputs: ["layer {T}.Bind", "fn {T}.Request.{op}", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
         name, options, retry, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
         restate.derived.service, restate.derived.handler, restate.derived.setting, restate.derived.matches, restate.derived.input,
         restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target, restate.derived.run_target,
+        Request, JsonReply, UnitReply, restate.Request.from_bytes, restate.Request.unit_from_bytes,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
     ],
 )
@@ -446,15 +450,15 @@ priv fn invoke_op(s: std.meta.Schema, mut b: std.meta.Builder, op: Op) -> std.me
     block(mut b, [got], empty)
 }
 
-/// Which of the four functions a handler gets.
+/// Which of the functions a handler gets.
 @derive(Copy, Eq)
-priv enum Way { Client, Start, Send, Target }
+priv enum Way { Request, Client, Start, Send, Target }
 
 /// `fn {T}.{way}.{op}(mut ctx, key, input)`
 priv fn caller(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, op: Op, way: Way) -> std.meta.Item fails { std.meta.Refused } {
     let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
     let params: Vec<std.meta.ParamSig> = []
-    if way != .Target {
+    if way != .Target && way != .Request {
         let ty = named(mut b, std.meta.declared_use(s, "restate.Context")?, [])
         params.push(std.meta.ParamSig { name: "ctx", ty, convention: .Inout, attrs: [], refined: .None })
     }
@@ -469,7 +473,7 @@ priv fn caller(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, op: Op, way
         call(mut b, std.meta.declared_use(s, target)?, [], [service, key, handler])
     }
     let target_ty = named(mut b, std.meta.declared_use(s, "restate.Target")?, [])
-    let way_name = match way { .Client => "Client", .Start => "Start", .Send => "Send", .Target => "Target" }
+    let way_name = match way { .Request => "Request", .Client => "Client", .Start => "Start", .Send => "Send", .Target => "Target" }
     let name = "${p.short_name}.${way_name}.${op.op}"
     if way == .Target {
         return std.meta.Item.Fn { name, params, return_type: target_ty, needs: [], overflow: .Default, body: target }
@@ -481,6 +485,21 @@ priv fn caller(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, op: Op, way
         call(mut b, std.meta.declared_use(s, "restate.derived.output")?, [input.ty], [value])
     } else {
         call(mut b, std.meta.declared_use(s, "restate.derived.empty")?, [], [])
+    }
+    if way == .Request {
+        let args: Vec<std.meta.CallArg> = [
+            std.meta.CallArg { convention: .Move, value: target },
+            std.meta.CallArg { convention: .Move, value: bytes },
+        ]
+        let (body, decoder) = if op.returns_output {
+            (call(mut b, std.meta.declared_use(s, "restate.Request.from_bytes")?, [op.returns], move args),
+             named(mut b, std.meta.declared_use(s, "restate.JsonReply")?, [op.returns]))
+        } else {
+            (call(mut b, std.meta.declared_use(s, "restate.Request.unit_from_bytes")?, [], move args),
+             named(mut b, std.meta.declared_use(s, "restate.UnitReply")?, []))
+        }
+        let return_type = named(mut b, std.meta.declared_use(s, "restate.Request")?, [op.returns, decoder])
+        return std.meta.Item.Fn { name, params, return_type, needs: [], overflow: .Default, body }
     }
     let ctx = std.meta.inout_arg(std.meta.param(mut b, 0))
     let args: Vec<std.meta.CallArg> = [ctx, std.meta.read_arg(target), std.meta.read_arg(bytes)]
@@ -509,7 +528,7 @@ priv fn derive(s: std.meta.Schema, kind: ServiceKind) -> std.meta.DerivePlan {
         let b = std.meta.builder(s)
         let items: Vec<std.meta.Item> = [bind_layer(s, mut b, p)?]
         for op in p.ops {
-            for way in [Way.Client, .Start, .Send, .Target] { items.push(caller(s, mut b, p, op, way)?) }
+            for way in [Way.Request, .Client, .Start, .Send, .Target] { items.push(caller(s, mut b, p, op, way)?) }
         }
         std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
     } catch {

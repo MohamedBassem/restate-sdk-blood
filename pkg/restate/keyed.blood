@@ -1,21 +1,19 @@
 /// The contexts of virtual objects and workflows. Each wraps a [[Context]] and adds only what Restate
 /// allows that kind of handler, so writing state from a shared handler doesn't compile.
-///
-/// Durable calls, generated clients and helper functions take the plain context: `ctx.base.sleep(d)`,
-/// `Counter.Client.add(mut ctx.base, "ann", 1)`.
+/// The common methods are generated in `forward.blood`.
 namespace restate
 
 /// For a virtual object's handlers that run one at a time per key: reads and writes state.
-pub linear struct ObjectContext { pub base: Context, priv key: str }
+pub linear struct ObjectContext { priv base: Context, priv key: str }
 
 /// For a virtual object's handlers that run alongside others: reads state.
-pub linear struct SharedObjectContext { pub base: Context, priv key: str }
+pub linear struct SharedObjectContext { priv base: Context, priv key: str }
 
 /// For a workflow's `run`: reads and writes state, and uses promises.
-pub linear struct WorkflowContext { pub base: Context, priv key: str }
+pub linear struct WorkflowContext { priv base: Context, priv key: str }
 
 /// For a workflow's other handlers: reads state and uses promises.
-pub linear struct SharedWorkflowContext { pub base: Context, priv key: str }
+pub linear struct SharedWorkflowContext { priv base: Context, priv key: str }
 
 // ── ObjectContext ───────────────────────────────────────────────────────────────────────────
 

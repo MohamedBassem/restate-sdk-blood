@@ -155,6 +155,14 @@ def case_replay():
     eq(ok("Suite/deterministic"), True)
 
 
+def case_typed_requests():
+    source, other = key(), key()
+    eq(ok(f"Store/{source}/forward", other), 2)
+    eq(ok(f"Store/{source}/count"), 2)
+    eq(ok(f"Store/{other}/get"), source)
+    eq(ok(f"Store/{source}/read_other", other), 2)
+
+
 def case_state():
     k = key()
     eq(ok(f"Store/{k}/get"), None)
