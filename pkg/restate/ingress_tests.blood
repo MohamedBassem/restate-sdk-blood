@@ -1,20 +1,22 @@
 namespace restate
 
-/// Answers every request with `status` and `body`, and records it as `path|headers|body`.
-layer Ingress.Fake(status: u16, move body: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Ingress {
+/// Answers every request with `status` and `body`, and records it as `path|headers|body`. A `source` says
+/// whose failure it is, in the header that Restate uses.
+layer Ingress.Fake(status: u16, move source: str, move body: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Ingress {
     fn post(path: str, headers: [Header], sent: [u8]) -> IngressResponse fails { IngressError } {
         let names = ""
         for h in headers { names.push("${h.name}=${h.value};") }
         let line = "${path}|${names}|${std.text.from_utf8_lossy(sent)}"
         seen.with_mutex { mut all => all.push(line.clone()) }
-        IngressResponse { status, body: std.bytes.of_str(body) }
+        let marked: Vec<Header> = if source.is_empty() { [] } else { [Header { name: "x-restate-error-source", value: source.clone() }] }
+        IngressResponse { status, headers: marked, body: std.bytes.of_str(body) }
     }
 }
 
 test "requests become paths, headers and bodies" {
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move seen)
-    provide { Ingress.Fake(200u16, "{\"invocationId\":\"inv_1\",\"status\":\"PreviouslyAccepted\"}", seen) } {
+    provide { Ingress.Fake(200u16, "", "{\"invocationId\":\"inv_1\",\"status\":\"PreviouslyAccepted\"}", seen) } {
         let add = Cart.Request.add("a/b ?é", "pen").with_idempotency_key("once").with_header("x-test", "yes")
         let sent = Ingress.send_after(add, std.time.millis(1500))?
         assert sent.id == "inv_1" && !sent.is_new
@@ -41,10 +43,12 @@ test "targets name invocations that already started" {
 }
 
 /// What a call and a peek make of an answer.
-fn answers(status: u16, body: str) -> (Result<u64, IngressError>, Result<Option<u64>, IngressError>) {
+fn answers(status: u16, body: str) -> (Result<u64, IngressError>, Result<Option<u64>, IngressError>) { answers_from("", status, body) }
+
+fn answers_from(source: str, status: u16, body: str) -> (Result<u64, IngressError>, Result<Option<u64>, IngressError>) {
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move seen)
-    provide { Ingress.Fake(status, body.clone(), seen) } {
+    provide { Ingress.Fake(status, source.clone(), body.clone(), seen) } {
         (try Ingress.call(Cart.Request.count("k")), try Ingress.peek_output<u64>("inv_1"))
     }
 }
@@ -58,6 +62,57 @@ test "a handler's failure differs from Restate's own" {
     let (called, _) = answers(502u16, "<html>")
     assert called == .Err(IngressError.Refused { code: 502u16, message: "<html>" })
     assert answers(200u16, "\"seven\"").0 is .Err(IngressError.BadReply { .. })
+}
+
+test "a handler may fail with any code" {
+    // The status follows the code where HTTP allows that, even when it means success.
+    let failed = "{\"code\":200,\"message\":\"odd\",\"source\":\"invocation\"}"
+    let (called, peeked) = answers_from("invocation", 200u16, failed)
+    assert called == .Err(IngressError.Terminal { code: 200u16, message: "odd", metadata: [] })
+    assert peeked is .Err(IngressError.Terminal { code: 200u16, .. })
+    assert answers_from("invocation", 500u16, "{\"code\":42,\"message\":\"odd\",\"source\":\"invocation\"}").0 is .Err(IngressError.Terminal { code: 42u16, .. })
+    // Without the header, a successful answer that looks like a failure is still an answer.
+    assert answers(200u16, failed).0 is .Err(IngressError.BadReply { .. })
+}
+
+test "an acknowledgement has to say whether the invocation is new" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    for (status, good) in [("\"Accepted\"", true), ("\"PreviouslyAccepted\"", true), ("\"Lost\"", false), ("null", false)] {
+        provide { Ingress.Fake(200u16, "", "{\"invocationId\":\"inv_1\",\"status\":${status}}", seen) } {
+            let got = try Ingress.send(Cart.Request.count("k"))
+            assert if good { got is .Ok(_) } else { got is .Err(IngressError.BadReply { .. }) }
+        }
+    }
+}
+
+test "only failures before the request count as not sent" {
+    let cases: Vec<(http.RequestError, bool)> = [
+        (.Connect { detail: "" }, false),
+        (.Dns { host: "h", detail: "" }, false),
+        (.Tls { kind: .UnknownCa, detail: "" }, false),
+        (.Tls { kind: .Closed, detail: "" }, true),
+        (.Tls { kind: .Protocol, detail: "" }, true),
+        (.BadRedirect { detail: "" }, true),
+        (.Timeout { phase: .Connect }, false),
+        (.Timeout { phase: .Total }, true),
+        (.Transport { detail: "" }, true),
+    ]
+    for (kind, sent) in cases {
+        let route = http.StubRoute.err(http.Method.Post, http.StubMatch.Url { url: "https://example.com/restate/call/store.Cart/k/itemCount" }, kind.clone())
+        provide { http.Client.Stub(http.ClientStubConfig { routes: [move route] }), Ingress.Over(IngressOptions.url("https://example.com")) } {
+            let got = try Ingress.call(Cart.Request.count("k"))
+            assert got is .Err(IngressError.Unreachable { maybe_sent, .. }) && maybe_sent == sent
+        }
+    }
+}
+
+test "errors don't repeat a password from the URL" {
+    for password in ["s3cret", "a/s3cret", "a@s3cret"] {
+        provide { http.Client.Stub(http.ClientStubConfig {}), Ingress.Over(IngressOptions.url("https://ann:${password}@example.com")) } {
+            assert (try Ingress.call(Cart.Request.count("k"))) is .Err(err) && !"${err}".contains("s3cret")
+        }
+    }
 }
 
 test "no output yet isn't a failure, unless the handler chose that code" {

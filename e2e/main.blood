@@ -18,6 +18,8 @@ pub shareable service Suite {
     @restate.options(inactivity_timeout: "10m")
     fn doze(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
     fn terminal(mut ctx: restate.Context) -> str fails { restate.Error };
+    /// Fails with `code`, and has no output that could show it.
+    fn fails_with(mut ctx: restate.Context, code: u16) fails { restate.Error };
     /// Fails `n` times with a retryable error, then returns how many attempts ran.
     fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
     fn flaky_run(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
@@ -186,6 +188,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     fn terminal(mut _ctx: restate.Context) -> str fails { restate.Error } {
         fail restate.Error.Terminal { code: 418u16, message: "I'm a teapot" }
     }
+    fn fails_with(mut _ctx: restate.Context, code: u16) fails { restate.Error } { fail restate.Error.Terminal { code, message: "as asked" } }
     fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error } {
         let attempt = Tally.next(ctx.invocation_id())
         if attempt <= n { fail restate.Error.Retryable { message: "not yet", after_ms: .Some(10) } }

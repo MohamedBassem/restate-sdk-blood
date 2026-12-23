@@ -69,8 +69,12 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
     expect((try restate.Ingress.call(Tuned.Request.hidden())) is .Err(restate.IngressError.Refused { code: 400u16, .. }), "a private handler")?
     let nobody = restate.Request.json<i64, i64>(restate.Target.service("Nobody", "home"), 1)
     expect((try restate.Ingress.call(nobody)) is .Err(restate.IngressError.Refused { code: 404u16, .. }), "an unknown service")?
-    let wrong = restate.Request.json<str, i64>(restate.Target.object("Store", k, "key_is"), "")
-    expect((try restate.Ingress.call(wrong)) is .Err(_), "a reply of another type")?
+    for code in [200u16, 204, 302, 42, 409, 503] {
+        let got = try restate.Ingress.call(Suite.Request.fails_with(code))
+        expect(got is .Err(restate.IngressError.Terminal { code: seen, .. }) && seen == code, "a failure with code ${code}: ${got}")?
+    }
+    let wrong = restate.Request.from_bytes<i64>(restate.Target.object("Store", k, "key_is"), [])
+    expect((try restate.Ingress.call(wrong)) is .Err(restate.IngressError.BadReply { .. }), "a reply of another type")?
 }
 
 priv fn wait_for_value(key: str) -> str needs { restate.Ingress } fails { restate.IngressError, Unexpected } {

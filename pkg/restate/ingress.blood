@@ -16,7 +16,8 @@ pub shareable service Ingress {
     fn post(path: str, headers: [Header], body: [u8]) -> IngressResponse fails { IngressError };
 }
 
-pub struct IngressResponse { pub status: u16, pub body: Vec<u8> }
+/// `headers` have lowercase names. Restate marks failures with `x-restate-error-source`.
+pub struct IngressResponse { pub status: u16, pub headers: Vec<Header> = [], pub body: Vec<u8> }
 
 /// Why a request through the [[Ingress]] failed.
 @derive(Eq, Show)
@@ -38,13 +39,14 @@ pub struct IngressOptions {
     priv url: str,
     priv headers: Vec<Header>,
     priv timeout_ms: u64,
+    priv max_reply: u64,
 }
 
 /// `url` is that of the ingress, such as `http://localhost:8080`.
 pub fn IngressOptions.url(url: str) -> IngressOptions {
     let end = url.len()
     while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
-    IngressOptions { url: url[..end].clone(), headers: [], timeout_ms: 0 }
+    IngressOptions { url: url[..end].clone(), headers: [], timeout_ms: 0, max_reply: 67_108_864 }
 }
 
 /// Authenticates with `token`, as Restate Cloud requires.
@@ -60,6 +62,27 @@ pub fn IngressOptions.with_header(move o: IngressOptions, name: str, value: str)
 pub fn IngressOptions.with_timeout(move o: IngressOptions, timeout: std.time.Duration) -> IngressOptions {
     o.timeout_ms = if timeout.ns > 1_000_000 { (timeout.ns / 1_000_000).to_u64() } else { 1 }
     o
+}
+
+/// The longest answer to accept, in bytes, since it is held in memory. A longer one is a `BadReply`, though
+/// the handler has finished. The default is 64 MiB.
+pub fn IngressOptions.with_max_reply(move o: IngressOptions, bytes: u64) -> IngressOptions {
+    o.max_reply = bytes
+    o
+}
+
+/// The user name and password in the URL, or empty. The HTTP client refuses such a URL.
+priv fn IngressOptions.credentials(o: IngressOptions) -> str {
+    let start = try { o.url.find("://")? + 3 } catch { NotFound {} => 0 }
+    // Up to the last `@`, since a password may well have a `/` or an `@` that isn't escaped.
+    let end = try { std.text.rfind(o.url, "@")? } catch { NotFound {} => 0 }
+    if end <= start { "" } else { o.url[start..end].clone() }
+}
+
+/// What went wrong, without the credentials.
+priv fn describe(options: IngressOptions, err: http.ClientError) -> str {
+    let secret = options.credentials()
+    if secret.is_empty() { err.describe() } else { err.describe().replace(secret, "...") }
 }
 
 /// Reaches the ingress over HTTP, with a new connection for each request.
@@ -79,11 +102,9 @@ pub layer Ingress.Over(move options: IngressOptions): Ingress needs { http.Clien
     fn post(path: str, headers: [Header], body: [u8]) -> IngressResponse fails { IngressError } { post_http(options, path, headers, body)? }
 }
 
-priv const MAX_REPLY: u64 = 67_108_864
-
 priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [u8]) -> IngressResponse needs { http.Client } fails { IngressError } {
     let request = http.ClientRequest.post("${options.url}${path}")
-        .with_max_response_bytes(MAX_REPLY)
+        .with_max_response_bytes(options.max_reply)
         .with_timeout(http.ClientTimeout { headers_ms: 0, total_ms: options.timeout_ms, idle_ms: 0 })
     if body.len() > 0 { request = request.with_bytes_body(body.to_vec()) }
     try {
@@ -93,20 +114,24 @@ priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [
     } catch { bad => fail .Unreachable { message: "bad header: ${bad}", maybe_sent: false } }
     try {
         let got = http.Client.execute(request)?
-        IngressResponse { status: got.status, body: move got.body }
+        let received = [Header { name: std.text.ascii_lower_str(h.name), value: std.text.from_utf8_lossy(h.value) } for h in got.headers.entries()]
+        IngressResponse { status: got.status, headers: received, body: move got.body }
     } catch {
         err => fail match err {
-            http.ClientError.Request { kind, .. } => IngressError.Unreachable { message: err.describe(), maybe_sent: maybe_sent(kind) },
-            http.ClientError.Response { .. } => IngressError.BadReply { message: err.describe() },
+            http.ClientError.Request { kind, .. } => IngressError.Unreachable { message: describe(options, err), maybe_sent: maybe_sent(kind) },
+            http.ClientError.Response { .. } => IngressError.BadReply { message: describe(options, err) },
         },
     }
 }
 
+/// False only for what is certain to come before the request. A TLS connection can also break after it, and a
+/// client that follows redirects has sent it by then.
 priv fn maybe_sent(kind: http.RequestError) -> bool {
     match kind {
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } => false,
+        .Tls { kind: .Disabled | .BadCert | .UnknownCa | .HostnameMismatch | .Expired, .. } => false,
         .Timeout { phase } => phase != http.TimeoutPhase.Connect,
-        .Transport { .. } | .BodyRead { .. } | .Cancelled => true,
-        _ => false,
+        _ => true,
     }
 }
 
@@ -143,7 +168,12 @@ priv fn submit<O, D: std.Copy>(request: Request<O, D>, path: str) -> Submitted<O
     let body = answered(Ingress.post(path, request.target.ingress_headers(), request.input)?)?
     let answer = json_object(body)
     let .Some(id) = text_field(answer, "invocationId") else { fail .BadReply { message: "Restate named no invocation" } }
-    Submitted { id, is_new: text_field(answer, "status") != .Some("PreviouslyAccepted"), decoder: request.decoder }
+    let is_new = match text_field(answer, "status") ?? "" {
+        "Accepted" => true,
+        "PreviouslyAccepted" => false,
+        other => fail .BadReply { message: "Restate didn't say whether the invocation is new: `${other}`" },
+    }
+    Submitted { id, is_new, decoder: request.decoder }
 }
 
 // ── Results of running invocations ──────────────────────────────────────────────────────────
@@ -245,7 +275,7 @@ priv fn by_target(verb: str, target: str) -> IngressResponse needs { Ingress } f
 
 priv fn peek_answer<O, D: ReplyDecoder<O>>(decoder: D, target: str) -> Option<O> needs { Ingress } fails { IngressError } {
     let got = by_target("output", target)?
-    if got.status == NOT_READY && !from_handler(json_object(got.body)) { return .None }
+    if got.status == NOT_READY && !got.is_failed_handler(json_object(got.body)) { return .None }
     .Some(decode_answer<O, D>(decoder, answered(got)?)?)
 }
 
@@ -258,19 +288,36 @@ priv fn decode_answer<O, D: ReplyDecoder<O>>(decoder: D, body: [u8]) -> O fails 
 
 /// The body of a successful answer.
 priv fn answered(got: IngressResponse) -> Vec<u8> fails { IngressError } {
-    if got.status >= 200 && got.status < 300 { return got.body.clone() }
+    let good = got.status >= 200 && got.status < 300
+    if good && got.source() is .None { return got.body.clone() }
     let answer = json_object(got.body)
     // Something other than Restate may answer too, such as a proxy.
     let message = text_field(answer, "message") ?? std.text.from_utf8_lossy(got.body)
-    if !from_handler(answer) { fail .Refused { code: got.status, message } }
+    if !got.is_failed_handler(answer) { fail .Refused { code: got.status, message } }
     let metadata: Vec<(str, str)> = []
     if field(answer, "metadata") is .Some(std.json.Value.Object { keys, values }) {
         for i in 0..keys.len() { metadata.push((keys[i].clone(), values[i].as_str() ?? "")) }
     }
-    fail .Terminal { code: got.status, message, metadata }
+    fail .Terminal { code: failure_code(answer) ?? got.status, message, metadata }
 }
 
-priv fn from_handler(answer: std.json.Value) -> bool { text_field(answer, "source") == .Some("invocation") }
+/// Whose failure this is, which only failures say. The status can't tell: it is the code that the handler
+/// failed with, even 200, or 500 if HTTP has no such status.
+priv fn IngressResponse.source(got: IngressResponse) -> Option<str> {
+    for h in got.headers { if h.name == "x-restate-error-source" { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Whether the handler failed, rather than Restate. A proxy may have dropped the header, so the body counts too.
+priv fn IngressResponse.is_failed_handler(got: IngressResponse, answer: std.json.Value) -> bool {
+    (got.source() ?? text_field(answer, "source") ?? "") == "invocation"
+}
+
+priv fn failure_code(answer: std.json.Value) -> Option<u16> {
+    let .Some(code) = field(answer, "code") else { return .None }
+    let .Some(n) = code.as_u64() else { return .None }
+    if n > std.u16.MAX.to_u64() { .None } else { .Some(n.to_u16()) }
+}
 
 priv fn json_object(body: [u8]) -> std.json.Value { std.json.decode_bytes<std.json.Value>(body) ?? .Null }
 
