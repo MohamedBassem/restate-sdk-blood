@@ -175,7 +175,7 @@ priv fn decode_outcome<T: std.Json>(move got: Outcome) -> T fails { Error } {
 /// `.None` for state that isn't set and for results that aren't there yet.
 priv fn decode_present<T: std.Json>(move got: Outcome) -> Option<T> fails { Error } {
     match move got {
-        .Success { bytes } => .Some(decode<T>(bytes)?),
+        .Success { bytes } => .Some(decode_outcome<T>(.Success { bytes })?),
         _ => .None,
     }
 }
@@ -194,8 +194,8 @@ pub fn Context.wait_timer(mut ctx: Context, t: Timer) needs { Runtime } fails { 
     let _ = ctx.consume(t.handle)?
 }
 
-/// Waits until any of `handles` completes and returns the index of the first that did.
-/// Its value is still there for [[Context.wait]].
+/// Waits until any of `handles` completes and returns its index. When several already have, the one that
+/// comes first in `handles` wins, whichever was faster. Its value is still there for [[Context.wait]].
 pub fn Context.wait_any(mut ctx: Context, handles: [Handle]) -> u64
     needs { Runtime } fails { Error } requires handles.len() > 0 {
     let raw = [h.raw for h in handles]
@@ -206,7 +206,8 @@ pub fn Context.wait_any(mut ctx: Context, handles: [Handle]) -> u64
     }
 }
 
-/// Waits until any of `handles` succeeds and returns its index, or `.None` when all of them failed.
+/// Waits until any of `handles` succeeds and returns its index, or `.None` when all of them failed. As in
+/// [[Context.wait_any]], the order of `handles` decides between several that already have.
 pub fn Context.wait_any_ok(mut ctx: Context, handles: [Handle]) -> Option<u64> needs { Runtime } fails { Error } {
     let raw = [h.raw for h in handles]
     loop {
@@ -430,6 +431,7 @@ priv fn Context.attach_raw<O>(mut ctx: Context, started: [u8]) -> Future<O> need
 }
 
 /// The invocation's result if it has one by now, or `.None` while it runs. When it failed, so does this.
+/// A handler that returns nothing counts as `null`: `peek_output<Option<bool>>(id)? is .Some(_)`.
 pub fn Context.peek_output<O: std.Json>(mut ctx: Context, invocation_id: str) -> Option<O> needs { Runtime } fails { Error } {
     ctx.peek_output_raw<O>(encode_id(invocation_id))?
 }

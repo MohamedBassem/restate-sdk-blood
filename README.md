@@ -155,9 +155,9 @@ let receipt = ctx.run_result_with<str>("charge", restate.RetryPolicy.attempts(5)
 
 If the closure fails with a `Retryable` that has an `after_ms`, the next try waits that long instead of what the policy says. The policy's limits still apply.
 
-`wait_any` and `wait_all` count a failed call as done. `wait_any_ok` waits for the first success, and returns `.None` when everything failed. `wait_all_ok` stops at the first failure and raises it.
+`wait_any` and `wait_all` count a failed call as done. `wait_any_ok` waits for the first success, and returns `.None` when everything failed. `wait_all_ok` stops at the first failure and raises it. If several calls are already done when you ask, `wait_any` and `wait_any_ok` pick the one that comes first in your list, not the one that finished first.
 
-`attach` waits for the result of an invocation that is already running, and `peek_output` returns `.None` while it runs. Both take an invocation id. With a target you can name a workflow by its key, or a call by its idempotency key:
+`attach` waits for the result of an invocation that is already running, and `peek_output` returns `.None` while it runs. For a handler that returns nothing, peek with `Option<bool>` as the type and check for `.Some(_)`. Both take an invocation id. With a target you can name a workflow by its key, or a call by its idempotency key:
 
 ```blood
 let result = ctx.attach_target<str>(Signup.Target.run("ann"))?
