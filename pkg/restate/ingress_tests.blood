@@ -1,0 +1,82 @@
+namespace restate
+
+/// Answers every request with `status` and `body`, and records it as `path|headers|body`.
+layer Ingress.Fake(status: u16, move body: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Ingress {
+    fn post(path: str, headers: [Header], sent: [u8]) -> IngressResponse fails { IngressError } {
+        let names = ""
+        for h in headers { names.push("${h.name}=${h.value};") }
+        let line = "${path}|${names}|${std.text.from_utf8_lossy(sent)}"
+        seen.with_mutex { mut all => all.push(line.clone()) }
+        IngressResponse { status, body: std.bytes.of_str(body) }
+    }
+}
+
+test "requests become paths, headers and bodies" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Ingress.Fake(200u16, "{\"invocationId\":\"inv_1\",\"status\":\"PreviouslyAccepted\"}", seen) } {
+        let add = Cart.Request.add("a/b ?é", "pen").with_idempotency_key("once").with_header("x-test", "yes")
+        let sent = Ingress.send_after(add, std.time.millis(1500))?
+        assert sent.id == "inv_1" && !sent.is_new
+        let _ = Ingress.send(Cart.Request.count("k").with_scope("t/1").with_limit_key("gold"))?
+        let _ = Ingress.send(Request.unit<i64>(Target.service("Mail", "deliver"), 1))?
+        Ingress.call(Order.Request.run("k"))?
+        Ingress.resolve_awakeable("sign_1", "yes")?
+    }
+    let got = seen.with_mutex { mut all => all.clone() }
+    assert got == [
+        "/restate/send/store.Cart/a%2Fb%20%3F%C3%A9/add?delay=1500ms|x-test=yes;idempotency-key=once;|\"pen\"",
+        "/restate/scope/t%2F1/send/store.Cart/k/itemCount|x-restate-limit-key=gold;|",
+        "/restate/send/Mail/deliver||1",
+        "/restate/call/Order/k/run||",
+        "/restate/awakeables/sign_1/resolve||\"yes\"",
+    ]
+}
+
+test "targets name invocations that already started" {
+    assert Order.Target.run("k\"1").with_scope("s").ingress_json()? == "{\"target\":\"workflow\",\"workflowName\":\"Order\",\"workflowKey\":\"k\\\"1\",\"scope\":\"s\"}"
+    assert Cart.Target.add("k").with_idempotency_key("once").ingress_json()? ==
+        "{\"target\":\"idempotentInvocation\",\"service\":\"store.Cart\",\"handler\":\"add\",\"idempotencyKey\":\"once\",\"key\":\"k\"}"
+    assert (try Order.Target.status("k").ingress_json()) is .Err(IngressError.Refused { .. })
+}
+
+/// What a call and a peek make of an answer.
+fn answers(status: u16, body: str) -> (Result<u64, IngressError>, Result<Option<u64>, IngressError>) {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Ingress.Fake(status, body.clone(), seen) } {
+        (try Ingress.call(Cart.Request.count("k")), try Ingress.peek_output<u64>("inv_1"))
+    }
+}
+
+test "a handler's failure differs from Restate's own" {
+    assert answers(200u16, "7") == (.Ok(7), .Ok(.Some(7)))
+    let (called, _) = answers(409u16, "{\"code\":409,\"message\":\"taken\",\"metadata\":{\"by\":\"ann\"},\"source\":\"invocation\"}")
+    assert called == .Err(IngressError.Terminal { code: 409u16, message: "taken", metadata: [("by", "ann")] })
+    let (called, _) = answers(404u16, "{\"code\":404,\"message\":\"not found\",\"source\":\"ingress\"}")
+    assert called == .Err(IngressError.Refused { code: 404u16, message: "not found" })
+    let (called, _) = answers(502u16, "<html>")
+    assert called == .Err(IngressError.Refused { code: 502u16, message: "<html>" })
+    assert answers(200u16, "\"seven\"").0 is .Err(IngressError.BadReply { .. })
+}
+
+test "no output yet isn't a failure, unless the handler chose that code" {
+    assert answers(470u16, "{\"code\":470,\"message\":\"not completed\",\"source\":\"ingress\"}").1 == .Ok(.None)
+    assert answers(470u16, "{\"code\":470,\"message\":\"mine\",\"source\":\"invocation\"}").1 is .Err(IngressError.Terminal { .. })
+}
+
+test "the ingress's URL may end in a slash" {
+    assert IngressOptions.url("http://localhost:8080/").url == "http://localhost:8080"
+}
+
+test "any http.Client will do" {
+    let config = http.ClientStubConfig {
+        routes: [http.StubRoute.text(http.Method.Post, http.StubMatch.Url { url: "https://example.com/base/restate/call/store.Cart/k/itemCount" }, 200u16, "3")]
+    }
+    provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com/base/").with_bearer("token")) } {
+        assert Ingress.call(Cart.Request.count("k"))? == 3
+    }
+    provide { http.Client.Stub(http.ClientStubConfig {}), Ingress.Over(IngressOptions.url("https://example.com").with_header("bad name", "x")) } {
+        assert (try Ingress.call(Cart.Request.count("k"))) is .Err(IngressError.Unreachable { maybe_sent: false, .. })
+    }
+}

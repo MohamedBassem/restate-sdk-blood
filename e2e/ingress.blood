@@ -1,0 +1,112 @@
+/// Calls the services through the ingress, the way a program outside Restate would. `scripts/e2e.py` runs it.
+namespace e2e
+
+@derive(Eq, Show)
+priv struct Unexpected { what: str }
+
+priv fn expect(good: bool, what: str) fails { Unexpected } { if !good { fail Unexpected { what: what.clone() } } }
+
+priv fn expect_same<T: std.Eq + std.Show>(got: T, want: T) fails { Unexpected } {
+    if got != want { fail Unexpected { what: "got ${got}, not ${want}" } }
+}
+
+/// `k` is a fresh key with characters that a path must escape, and `once` a fresh idempotency key.
+fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fails { Unexpected, restate.IngressError } {
+    // Calls, with and without input and output.
+    let pair = restate.Ingress.call(Suite.Request.echo(Pair { left: "é", right: [1, -2], note: .None }))?
+    expect(pair.left == "é" && pair.right == [1, -2] && pair.note is .None, "echo")?
+    for key in [k.clone(), "..", "%2F"] { expect_same(restate.Ingress.call(Store.Request.key_is(key))?, key)? }
+    restate.Ingress.call(Store.Request.put(k, "v"))?
+    expect_same(restate.Ingress.call(Store.Request.get(k))?, .Some("v"))?
+    expect_same(restate.Ingress.call(Suite.Request.headers().with_header("x-test", "yes"))?, "yes")?
+    expect_same(restate.Ingress.call(Suite.Request.large(9))?.len(), 9 * 1_048_576)?
+
+    // An idempotency key makes the second one a repeat of the first.
+    let add = Store.Request.add(k, 2).with_idempotency_key(once)
+    expect_same(restate.Ingress.call(add)?, 2)?
+    let again = restate.Ingress.send(add)?
+    expect(!again.is_new, "a repeated send counted as new")?
+    expect_same(restate.Ingress.wait(again)?, 2)?
+    expect_same(restate.Ingress.attach_target<i64>(Store.Target.add(k).with_idempotency_key(once))?, 2)?
+    expect_same(restate.Ingress.call(Store.Request.count(k))?, 2)?
+
+    // Sends, and looking at them.
+    let started = std.sys.Clock.now()
+    let nap = restate.Ingress.send_after(Suite.Request.nap(100), std.time.millis(900))?
+    expect(nap.is_new && nap.id.starts_with("inv_"), "send")?
+    expect_same(restate.Ingress.peek(nap)?, .None)?
+    expect_same(restate.Ingress.wait(nap)?, "rested")?
+    expect(std.sys.Clock.now() - started >= 1_000_000_000, "the delay was ignored")?
+    expect_same(restate.Ingress.peek(nap)?, .Some("rested"))?
+    expect_same(restate.Ingress.attach<str>(nap.id)?, "rested")?
+    let nothing = restate.Ingress.send(Suite.Request.rest())?
+    restate.Ingress.wait(nothing)?
+    expect(restate.Ingress.peek_output<Option<bool>>(nothing.id)? is .Some(_), "a finished handler without output")?
+
+    // A workflow by its key.
+    let run = restate.Ingress.send(Approval.Request.run(k))?
+    expect_same(restate.Ingress.peek_output_target<str>(Approval.Target.run(k))?, .None)?
+    restate.Ingress.call(Approval.Request.approve(k, "ann"))?
+    expect_same(restate.Ingress.wait(run)?, "approved by ann")?
+    expect_same(restate.Ingress.attach_target<str>(Approval.Target.run(k))?, "approved by ann")?
+    expect(!restate.Ingress.send(Approval.Request.run(k))?.is_new, "a workflow ran twice")?
+
+    // Awakeables.
+    for resolve in [true, false] {
+        let key = "${k}-${resolve}"
+        let waiting = restate.Ingress.send(Suite.Request.awakeable(key))?
+        let id = wait_for_value(key)?
+        if resolve { restate.Ingress.resolve_awakeable(id, "hi")? } else { restate.Ingress.reject_awakeable(id, "no")? }
+        let got = try restate.Ingress.wait(waiting)
+        let want: Result<str, restate.IngressError> = if resolve { .Ok("hi") } else { .Err(restate.IngressError.Terminal { code: 500u16, message: "no", metadata: [] }) }
+        expect_same(got, want)?
+    }
+
+    // Failures.
+    expect_same(try restate.Ingress.call(Suite.Request.terminal()), .Err(restate.IngressError.Terminal { code: 418u16, message: "I'm a teapot", metadata: [] }))?
+    let declined = try restate.Ingress.call(Suite.Request.declines())
+    expect(declined is .Err(restate.IngressError.Terminal { metadata, .. }) && metadata.len() > 0, "metadata is missing")?
+    expect((try restate.Ingress.call(Tuned.Request.hidden())) is .Err(restate.IngressError.Refused { code: 400u16, .. }), "a private handler")?
+    let nobody = restate.Request.json<i64, i64>(restate.Target.service("Nobody", "home"), 1)
+    expect((try restate.Ingress.call(nobody)) is .Err(restate.IngressError.Refused { code: 404u16, .. }), "an unknown service")?
+    let wrong = restate.Request.json<str, i64>(restate.Target.object("Store", k, "key_is"), "")
+    expect((try restate.Ingress.call(wrong)) is .Err(_), "a reply of another type")?
+}
+
+priv fn wait_for_value(key: str) -> str needs { restate.Ingress } fails { restate.IngressError, Unexpected } {
+    for _ in 0..200 { if restate.Ingress.call(Store.Request.get(key))? is .Some(id) { return id } }
+    fail Unexpected { what: "no awakeable" }
+}
+
+fn check_scope(once: str) needs { restate.Ingress } fails { Unexpected, restate.IngressError } {
+    let request = Suite.Request.scope_is().with_scope("tenant-1").with_limit_key("gold").with_idempotency_key(once)
+    expect_same(restate.Ingress.call(request)?, [.Some("tenant-1"), .Some("gold")])?
+    let target = Suite.Target.scope_is().with_idempotency_key(once)
+    expect_same(restate.Ingress.attach_target<Vec<Option<str>>>(target.with_scope("tenant-1"))?, [.Some("tenant-1"), .Some("gold")])?
+}
+
+fn check_unreachable() needs { restate.Ingress } fails { Unexpected } {
+    let got = try restate.Ingress.call(Suite.Request.nap(5000))
+    expect(got is .Err(restate.IngressError.Unreachable { maybe_sent: false, .. }), "no server: ${got}")?
+}
+
+fn check_timeout() needs { restate.Ingress } fails { Unexpected } {
+    let got = try restate.Ingress.call(Suite.Request.nap(5000))
+    expect(got is .Err(restate.IngressError.Unreachable { maybe_sent: true, .. }), "timeout: ${got}")?
+}
+
+/// Everything above, against the ingress at `url`. Prints what went wrong, if anything did.
+fn check_all(url: str, once: str) -> u8 needs { std.sys.Host } {
+    try {
+        provide { restate.Ingress.Live(restate.IngressOptions.url(url)) } {
+            check_ingress("${once}/ ?%é", once)?
+            if std.sys.Env.var_non_empty("SCOPES") is .Some(_) { check_scope(once)? }
+        }
+        provide { restate.Ingress.Live(restate.IngressOptions.url("http://127.0.0.1:1")) } { check_unreachable()? }
+        provide { restate.Ingress.Live(restate.IngressOptions.url(url).with_timeout(std.time.millis(500))) } { check_timeout()? }
+        0u8
+    } catch {
+        Unexpected { what } => { std.sys.Stdio.eprintln(what); 1u8 },
+        err => { std.sys.Stdio.eprintln("${err}"); 1u8 },
+    }
+}
