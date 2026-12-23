@@ -1,0 +1,644 @@
+/// Calls handlers from outside Restate, such as from a web server or a command line tool.
+///
+/// ```blood
+/// provide { std.sys.Host, restate.Ingress.Live(restate.IngressOptions.url("http://localhost:8080")) } {
+///     let count = restate.Ingress.call(Counter.Request.add("ann", 1))?
+/// }
+/// ```
+///
+/// It takes the same typed requests as [[Context.call]]. Inside a handler use the context instead, since
+/// these calls aren't durable. Needs Restate 1.8.
+namespace restate
+
+/// Names a running or finished invocation, by its `inv_...` id or by the target that started it.
+@derive(Eq, Show)
+pub enum InvocationRef {
+    Id { id: str },
+    Target { target: Target },
+}
+
+/// Where an invocation is in its lifecycle, from [[Ingress.status]] and [[Ingress.status_target]].
+@derive(Eq, Show)
+pub enum InvocationStatus {
+    /// Stored by Restate and waiting to run, such as a delayed or queued call.
+    Created,
+    /// Running, suspended, or paused.
+    Started,
+    /// Finished successfully.
+    Succeeded,
+    /// Ended with this terminal failure.
+    Failed { code: u16, message: str, metadata: Vec<(str, str)> = [] },
+}
+
+/// One operation against Restate's ingress.
+@derive(Eq, Show)
+pub enum IngressOp {
+    Call { target: Target, input: Vec<u8> },
+    Send { target: Target, input: Vec<u8>, delay: std.time.Duration },
+    Attach { invocation: InvocationRef },
+    Peek { invocation: InvocationRef },
+    Status { invocation: InvocationRef },
+    ResolveAwakeable { id: str, payload: Vec<u8> },
+    RejectAwakeable { id: str, reason: str },
+}
+
+/// What [[Ingress.perform]] returns for an [[IngressOp]].
+@derive(Eq, Show)
+pub enum IngressOutcome {
+    /// Encoded reply of `Call` or `Attach`.
+    Output { bytes: Vec<u8> },
+    /// Acknowledgement of `Send`.
+    Accepted { id: str, is_new: bool },
+    /// Encoded reply of `Peek`, or `.None` while the invocation still runs.
+    Peeked { bytes: Option<Vec<u8>> },
+    /// Lifecycle state of `Status`.
+    Status { status: InvocationStatus },
+    /// Acknowledgement of `ResolveAwakeable` or `RejectAwakeable`.
+    Done,
+}
+
+/// A connection to Restate's ingress. [[Ingress.Live]] and [[Ingress.Over]] talk HTTP; a test can
+/// provide its own layer directly in terms of [[IngressOp]] without speaking HTTP.
+pub shareable service Ingress {
+    /// Runs `op`. When `timeout` is `.Some`, it overrides the client's default timeout for this request.
+    fn perform(op: IngressOp, timeout: Option<std.time.Duration>) -> IngressOutcome fails { IngressError };
+}
+
+/// Why a request through the [[Ingress]] failed.
+@derive(Eq, Show)
+pub enum IngressError {
+    /// The handler ended with this [[Error]] `.Terminal`. Restate won't run it again.
+    Terminal { code: u16, message: str, metadata: Vec<(str, str)> = [] },
+    /// Restate itself refused, with this HTTP status: there is no such handler, say, or it is private.
+    /// After a 5xx (or 408) the handler may still run; 429 means Restate rejected it before starting.
+    Refused { code: u16, message: str },
+    /// The request makes no sense, such as one with a bad header, a bad URL, or a target that names no
+    /// invocation. It wasn't sent, and repeating it won't help.
+    Invalid { message: str },
+    /// No answer came. If `maybe_sent`, the handler may still run, so only repeat a request that has an
+    /// idempotency key or runs a workflow.
+    Unreachable { message: str, maybe_sent: bool },
+    /// The answer isn't what the request's type promises, or exceeded `max_reply`.
+    BadReply { message: str },
+}
+
+/// Whether repeating the request is both worth trying and safe. Pass `idempotent: true` only when the
+/// request has an idempotency key, runs a workflow, or only reads (such as `attach`, `peek`, or `status`).
+pub fn IngressError.is_retryable(err: IngressError, idempotent: bool) -> bool {
+    match err {
+        .Terminal { .. } | .Invalid { .. } | .BadReply { .. } => false,
+        .Refused { code, .. } => match code {
+            429u16 => true,
+            408u16 | 500u16 | 502u16 | 503u16 | 504u16 => idempotent,
+            _ => false,
+        },
+        .Unreachable { maybe_sent, .. } => !maybe_sent || idempotent,
+    }
+}
+
+/// Where the ingress is, and what to send along with every request.
+pub struct IngressOptions {
+    priv url: str,
+    priv bearer: Option<str>,
+    priv headers: Vec<Header>,
+    priv timeout_ms: u64,
+    priv max_reply: u64,
+}
+
+/// `url` is that of the ingress, such as `http://localhost:8080`.
+pub fn IngressOptions.url(url: str) -> IngressOptions {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    IngressOptions { url: url[..end].clone(), bearer: .None, headers: [], timeout_ms: 0, max_reply: 67_108_864 }
+}
+
+/// Authenticates with `token`, as Restate Cloud requires. Requests fail if it is empty or has whitespace.
+pub fn IngressOptions.with_bearer(move o: IngressOptions, token: str) -> IngressOptions {
+    o.headers = without_header(o.headers, "authorization")
+    o.bearer = .Some(token.clone())
+    o
+}
+
+/// Repeating a `name` sends every value. A request's own headers replace these.
+pub fn IngressOptions.with_header(move o: IngressOptions, name: str, value: str) -> IngressOptions {
+    if same_name(name, "authorization") { o.bearer = .None }
+    o.headers.push(Header { name: name.clone(), value: value.clone() })
+    o
+}
+
+/// Gives up on an answer after `timeout`, which leaves the handler running. The default is unbounded
+/// (about three weeks on [[Ingress.Live]]), since a handler may take days. The shortest is a millisecond,
+/// even if `timeout` is zero or less.
+pub fn IngressOptions.with_timeout(move o: IngressOptions, timeout: std.time.Duration) -> IngressOptions {
+    o.timeout_ms = clamp_timeout_ms(timeout)
+    o
+}
+
+/// The longest answer to accept, in bytes, since it is held in memory. A longer one is a `BadReply`, though
+/// the handler has finished. The default is 64 MiB.
+pub fn IngressOptions.with_max_reply(move o: IngressOptions, bytes: u64) -> IngressOptions {
+    o.max_reply = bytes
+    o
+}
+
+priv fn clamp_timeout_ms(timeout: std.time.Duration) -> u64 {
+    if timeout.ns > 1_000_000 { (timeout.ns / 1_000_000).to_u64() } else { 1 }
+}
+
+/// A pooled `http.Client.Reactor` configuration that permits cleartext HTTP and private addresses,
+/// as local and VPC Restate servers usually need. Pass it to `http.Client.Reactor(...)` alongside
+/// [[Ingress.Over]] to reuse connections across calls.
+pub fn Ingress.reactor_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+/// Reaches the ingress over HTTP, with a new connection for each request. For connection reuse, provide
+/// `http.Client.Reactor(restate.Ingress.reactor_config())` alongside [[Ingress.Over]].
+pub layer Ingress.Live(move options: IngressOptions): Ingress
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn perform(op: IngressOp, timeout: Option<std.time.Duration>) -> IngressOutcome fails { IngressError } {
+        // Restate usually is at a private address, often without TLS. The package refuses both by default.
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            perform_http(options, op, timeout, false)?
+        }
+    }
+}
+
+/// Reaches the ingress through the program's own `http.Client`, which may keep connections open or
+/// add to the requests. Don't let it repeat a `POST` — and don't let it follow redirects unless it
+/// reports post-redirect failures with the redirect URL or as `Transport` (as `http.Client.Redirects`
+/// does) — unless every request has an idempotency key.
+pub layer Ingress.Over(move options: IngressOptions): Ingress needs { http.Client } {
+    fn perform(op: IngressOp, timeout: Option<std.time.Duration>) -> IngressOutcome fails { IngressError } {
+        perform_http(options, op, timeout, true)?
+    }
+}
+
+/// Overrides the timeout for every [[Ingress]] request inside its `provide` block, without replacing
+/// the underlying client or connection pool.
+pub layer Ingress.WithTimeout(timeout: std.time.Duration): Ingress needs { Ingress } {
+    fn perform(op: IngressOp, inner: Option<std.time.Duration>) -> IngressOutcome fails { IngressError } {
+        Ingress.perform(op, .Some(inner ?? timeout))?
+    }
+}
+
+// ── Calls ───────────────────────────────────────────────────────────────────────────────────
+
+/// Calls a handler and waits for its typed response. The ingress takes idempotency keys, limit keys
+/// and headers in printable ASCII only.
+pub fn Ingress.call<O, D: ReplyDecoder<O>>(request: Request<O, D>) -> O needs { Ingress } fails { IngressError } {
+    let bytes = expect_output(Ingress.perform(.Call { target: request.target.clone(), input: request.input.clone() }, .None)?)?
+    decode_answer<O, D>(request.decoder, bytes)?
+}
+
+/// Starts a handler without waiting for its response. This returns once Restate has stored the request.
+pub fn Ingress.send<O, D: std.Copy>(request: Request<O, D>) -> Submitted<O, D> needs { Ingress } fails { IngressError } {
+    Ingress.send_after<O, D>(request, std.time.Duration { ns: 0 })?
+}
+
+/// [[Ingress.send]] for delivery after `delay`. A delay under a millisecond sends immediately.
+pub fn Ingress.send_after<O, D: std.Copy>(request: Request<O, D>, delay: std.time.Duration) -> Submitted<O, D> needs { Ingress } fails { IngressError } {
+    let (id, is_new) = expect_accepted(Ingress.perform(.Send { target: request.target.clone(), input: request.input.clone(), delay }, .None)?)?
+    Submitted { id, is_new, decoder: request.decoder }
+}
+
+/// An invocation that Restate accepted. Pass it to [[Ingress.wait]] or [[Ingress.peek]], or keep its `id`.
+pub struct Submitted<O, D = JsonReply<O>> {
+    pub id: str,
+    /// Whether this request started it. An earlier one with the same idempotency or workflow key may have.
+    pub is_new: bool,
+    priv decoder: D,
+}
+
+// ── Results of running invocations ──────────────────────────────────────────────────────────
+
+/// Waits for the response of what [[Ingress.send]] started. It can wait again, say after a timeout. Elsewhere, use
+/// [[Ingress.attach]] with the `id`.
+pub fn Ingress.wait<O, D: ReplyDecoder<O>>(submitted: Submitted<O, D>) -> O needs { Ingress } fails { IngressError } {
+    let bytes = expect_output(Ingress.perform(.Attach { invocation: .Id { id: submitted.id.clone() } }, .None)?)?
+    decode_answer<O, D>(submitted.decoder, bytes)?
+}
+
+/// The response of what [[Ingress.send]] started, or `.None` while it runs.
+pub fn Ingress.peek<O, D: ReplyDecoder<O>>(submitted: Submitted<O, D>) -> Option<O> needs { Ingress } fails { IngressError } {
+    match expect_peeked(Ingress.perform(.Peek { invocation: .Id { id: submitted.id.clone() } }, .None)?)? {
+        .Some(bytes) => .Some(decode_answer<O, D>(submitted.decoder, bytes)?),
+        .None => .None,
+    }
+}
+
+/// Waits for the response of a running invocation. For a handler that returns nothing, use [[Ingress.attach_unit]].
+pub fn Ingress.attach<O: std.Json>(invocation_id: str) -> O needs { Ingress } fails { IngressError } {
+    let bytes = expect_output(Ingress.perform(.Attach { invocation: .Id { id: invocation_id.clone() } }, .None)?)?
+    decode_answer<O, JsonReply<O>>(JsonReply {}, bytes)?
+}
+
+/// [[Ingress.attach]] for a handler that returns nothing.
+pub fn Ingress.attach_unit(invocation_id: str) needs { Ingress } fails { IngressError } {
+    let _ = expect_output(Ingress.perform(.Attach { invocation: .Id { id: invocation_id.clone() } }, .None)?)?
+}
+
+/// [[Ingress.attach]] by what started the invocation: a workflow's `run`, as in `Signup.Target.run("ann")`, or
+/// a target with an idempotency key. For a handler that returns nothing, use [[Ingress.attach_target_unit]].
+pub fn Ingress.attach_target<O: std.Json>(target: Target) -> O needs { Ingress } fails { IngressError } {
+    let bytes = expect_output(Ingress.perform(.Attach { invocation: .Target { target: target.clone() } }, .None)?)?
+    decode_answer<O, JsonReply<O>>(JsonReply {}, bytes)?
+}
+
+/// [[Ingress.attach_target]] for a handler that returns nothing.
+pub fn Ingress.attach_target_unit(target: Target) needs { Ingress } fails { IngressError } {
+    let _ = expect_output(Ingress.perform(.Attach { invocation: .Target { target: target.clone() } }, .None)?)?
+}
+
+/// The response of an invocation, or `.None` while it runs. For a handler that returns nothing, use
+/// [[Ingress.peek_output_unit]].
+pub fn Ingress.peek_output<O: std.Json>(invocation_id: str) -> Option<O> needs { Ingress } fails { IngressError } {
+    match expect_peeked(Ingress.perform(.Peek { invocation: .Id { id: invocation_id.clone() } }, .None)?)? {
+        .Some(bytes) => .Some(decode_answer<O, JsonReply<O>>(JsonReply {}, bytes)?),
+        .None => .None,
+    }
+}
+
+/// Whether a unit-returning invocation has finished. Returns `false` while it runs, `true` once it
+/// succeeded, and fails `.Terminal` if the handler failed.
+pub fn Ingress.peek_output_unit(invocation_id: str) -> bool needs { Ingress } fails { IngressError } {
+    expect_peeked(Ingress.perform(.Peek { invocation: .Id { id: invocation_id.clone() } }, .None)?)? is .Some(_)
+}
+
+/// [[Ingress.peek_output]] by what started the invocation, see [[Ingress.attach_target]].
+pub fn Ingress.peek_output_target<O: std.Json>(target: Target) -> Option<O> needs { Ingress } fails { IngressError } {
+    match expect_peeked(Ingress.perform(.Peek { invocation: .Target { target: target.clone() } }, .None)?)? {
+        .Some(bytes) => .Some(decode_answer<O, JsonReply<O>>(JsonReply {}, bytes)?),
+        .None => .None,
+    }
+}
+
+/// [[Ingress.peek_output_unit]] by what started the invocation, see [[Ingress.attach_target]].
+pub fn Ingress.peek_output_target_unit(target: Target) -> bool needs { Ingress } fails { IngressError } {
+    expect_peeked(Ingress.perform(.Peek { invocation: .Target { target: target.clone() } }, .None)?)? is .Some(_)
+}
+
+/// The lifecycle stage of an invocation without fetching its output payload.
+pub fn Ingress.status(invocation_id: str) -> InvocationStatus needs { Ingress } fails { IngressError } {
+    expect_status(Ingress.perform(.Status { invocation: .Id { id: invocation_id.clone() } }, .None)?)?
+}
+
+/// [[Ingress.status]] by what started the invocation, see [[Ingress.attach_target]].
+pub fn Ingress.status_target(target: Target) -> InvocationStatus needs { Ingress } fails { IngressError } {
+    expect_status(Ingress.perform(.Status { invocation: .Target { target: target.clone() } }, .None)?)?
+}
+
+// ── Awakeables ──────────────────────────────────────────────────────────────────────────────
+
+/// Completes the [[Context.awakeable]] with this id.
+pub fn Ingress.resolve_awakeable<T: std.Json>(id: str, value: T) needs { Ingress } fails { IngressError } {
+    expect_done(Ingress.perform(.ResolveAwakeable { id: id.clone(), payload: std.bytes.of_str(std.json.encode<T>(value)) }, .None)?)?
+}
+
+/// Fails the awakeable: whoever waits on it gets a `.Terminal`.
+pub fn Ingress.reject_awakeable(id: str, reason: str) needs { Ingress } fails { IngressError } {
+    expect_done(Ingress.perform(.RejectAwakeable { id: id.clone(), reason: reason.clone() }, .None)?)?
+}
+
+priv fn expect_output(move got: IngressOutcome) -> Vec<u8> fails { IngressError } {
+    match move got {
+        .Output { bytes } => bytes,
+        _ => fail .BadReply { message: "ingress layer returned the wrong outcome for call/attach" },
+    }
+}
+
+priv fn expect_accepted(move got: IngressOutcome) -> (str, bool) fails { IngressError } {
+    match move got {
+        .Accepted { id, is_new } => (id, is_new),
+        _ => fail .BadReply { message: "ingress layer returned the wrong outcome for send" },
+    }
+}
+
+priv fn expect_peeked(move got: IngressOutcome) -> Option<Vec<u8>> fails { IngressError } {
+    match move got {
+        .Peeked { bytes } => bytes,
+        _ => fail .BadReply { message: "ingress layer returned the wrong outcome for peek" },
+    }
+}
+
+priv fn expect_status(move got: IngressOutcome) -> InvocationStatus fails { IngressError } {
+    match move got {
+        .Status { status } => status,
+        _ => fail .BadReply { message: "ingress layer returned the wrong outcome for status" },
+    }
+}
+
+priv fn expect_done(move got: IngressOutcome) fails { IngressError } {
+    match move got {
+        .Done => (),
+        _ => fail .BadReply { message: "ingress layer returned the wrong outcome for awakeable" },
+    }
+}
+
+priv fn decode_answer<O, D: ReplyDecoder<O>>(decoder: D, body: [u8]) -> O fails { IngressError } {
+    try { decoder.decode_reply(body)? } catch {
+        Error.Terminal { message, .. } => fail .BadReply { message },
+        other => fail .BadReply { message: "${other}" },
+    }
+}
+
+// ── HTTP transport & wire format ────────────────────────────────────────────────────────────
+
+/// `headers` have lowercase names. Restate marks failures with `x-restate-error-source`.
+priv struct WireResponse { status: u16, headers: Vec<Header> = [], body: Vec<u8> }
+
+/// Restate's status for an invocation that has no output yet.
+priv const NOT_READY: u16 = 470u16
+
+priv fn json_header() -> Vec<Header> { [Header { name: "content-type", value: "application/json" }] }
+
+priv fn perform_http(
+    options: IngressOptions,
+    op: IngressOp,
+    timeout: Option<std.time.Duration>,
+    may_redirect: bool,
+) -> IngressOutcome needs { http.Client } fails { IngressError } {
+    let timeout_ms = match timeout {
+        .Some(d) => clamp_timeout_ms(d),
+        .None => options.timeout_ms,
+    }
+    match op {
+        .Call { target, input } => {
+            let got = post_http(options, target.ingress_path("call"), target.ingress_headers(), input, timeout_ms, may_redirect)?
+            .Output { bytes: answered(got)? }
+        },
+        .Send { target, input, delay } => {
+            let path = target.ingress_path("send")
+            let ms = delay.ns / 1_000_000
+            if ms > 0 { path.push("?delay=${ms}ms") }
+            let body = answered(post_http(options, path, target.ingress_headers(), input, timeout_ms, may_redirect)?)?
+            let answer = json_object(body)
+            let .Some(id) = text_field(answer, "invocationId") else { fail .BadReply { message: "Restate named no invocation" } }
+            let is_new = match text_field(answer, "status") ?? "" {
+                "Accepted" => true,
+                "PreviouslyAccepted" => false,
+                other => fail .BadReply { message: "Restate didn't say whether the invocation is new: `${other}`" },
+            }
+            .Accepted { id, is_new }
+        },
+        .Attach { invocation } => {
+            let body = invocation.ingress_json()?
+            let got = post_http(options, "/restate/attach", json_header(), body, timeout_ms, may_redirect)?
+            .Output { bytes: answered(got)? }
+        },
+        .Peek { invocation } => {
+            let body = invocation.ingress_json()?
+            let got = post_http(options, "/restate/output", json_header(), body, timeout_ms, may_redirect)?
+            if got.status == NOT_READY && !got.is_failed_handler(json_object(got.body)) { return .Peeked { bytes: .None } }
+            .Peeked { bytes: .Some(answered(got)?) }
+        },
+        .Status { invocation } => {
+            let body = invocation.ingress_json()?
+            let got = post_http(options, "/restate/status", json_header(), body, timeout_ms, may_redirect)?
+            .Status { status: decode_status(answered(got)?)? }
+        },
+        .ResolveAwakeable { id, payload } => {
+            let _ = answered(post_http(options, "/restate/awakeables/${segment(id)}/resolve", json_header(), payload, timeout_ms, may_redirect)?)?
+            .Done
+        },
+        .RejectAwakeable { id, reason } => {
+            let _ = answered(post_http(options, "/restate/awakeables/${segment(id)}/reject", [Header { name: "content-type", value: "text/plain" }], reason, timeout_ms, may_redirect)?)?
+            .Done
+        },
+    }
+}
+
+/// `may_redirect` if the client may follow redirects, so that an error can come after the request.
+priv fn post_http(
+    options: IngressOptions,
+    path: str,
+    headers: [Header],
+    body: [u8],
+    timeout_ms: u64,
+    may_redirect: bool,
+) -> WireResponse needs { http.Client } fails { IngressError } {
+    if options.url.contains("?") || options.url.contains("#") {
+        fail .Invalid { message: "bad url: ${without_credentials(options.url, options.url)}" }
+    }
+    let full_url = "${options.url}${path}"
+    let url = try { http.parse_url(full_url)? } catch {
+        http.BadUrl { .. } => fail .Invalid { message: "bad url: ${without_credentials(options.url, options.url)}" },
+    }
+    let request = http.ClientRequest.post(full_url)
+        .with_max_response_bytes(options.max_reply)
+        .with_timeout(http.ClientTimeout { headers_ms: 0, total_ms: timeout_ms, idle_ms: 0 })
+    if body.len() > 0 { request = request.with_bytes_body(body.to_vec()) }
+    for h in options.headers { ensure_ascii_header(h.name, h.value)? }
+    for h in headers { ensure_ascii_header(h.name, h.value)? }
+    try {
+        if body.len() > 0 { request = request.with_header("content-type", "application/json")? }
+        if options.bearer is .Some(token) { request = request.with_bearer(token)? }
+        request = with_headers(move request, options.headers)?
+        request = with_headers(move request, headers)?
+    } catch { bad => fail .Invalid { message: "bad header: ${bad}" } }
+    try {
+        let got = http.Client.execute(request)?
+        let received = [Header { name: std.text.ascii_lower_str(h.name), value: std.text.from_utf8_lossy(h.value) } for h in got.headers.entries()]
+        WireResponse { status: got.status, headers: received, body: move got.body }
+    } catch {
+        err => {
+            let message = without_credentials(options.url, err.describe())
+            fail match err {
+                http.ClientError.Request { url: err_url, kind, .. } => {
+                    let redirected = may_redirect && err_url != full_url
+                    if !redirected && is_invalid(kind, may_redirect, url.scheme is .Http) {
+                        IngressError.Invalid { message }
+                    } else {
+                        IngressError.Unreachable { message, maybe_sent: redirected || maybe_sent(kind, may_redirect) }
+                    }
+                },
+                http.ClientError.Response { .. } => IngressError.BadReply { message },
+            }
+        },
+    }
+}
+
+/// Restate's ingress parses headers as ASCII (`HeaderValue::to_str`), whereas HTTP permits `obs-text` (`>= 0x80`).
+priv fn ensure_ascii_header(name: str, value: str) fails { IngressError } {
+    let bytes: [u8] = value
+    for b in bytes {
+        if b >= 128u8 { fail .Invalid { message: "bad header: non-ASCII byte in header ${name}" } }
+    }
+}
+
+/// `text` without the user name and password that `url` may have. The HTTP client refuses such a URL.
+priv fn without_credentials(url: str, text: str) -> str {
+    let out = text.clone()
+    let start = try { url.find("://")? + 3 } catch { NotFound {} => 0 }
+    let slash = start
+    while slash < url.len() && url.byte(slash) != '/' { slash += 1 }
+    // Without either of these it is only a host, and an `@` after it belongs to the path.
+    if !url[start..slash].contains("@") && !url[start..slash].contains(":") { return out }
+    // A password may well have a `/` or an `@` that isn't escaped, so any `@` could be the one that ends it.
+    let end = url.len()
+    while end > start + 1 {
+        end -= 1
+        if url.byte(end) == '@' { out = out.replace(url[start..end], "...") }
+    }
+    out
+}
+
+/// Adds all of `headers`, in place of those of the same name that `request` already has.
+priv fn with_headers(move request: http.ClientRequest, headers: [Header]) -> http.ClientRequest fails { http.InvalidHeader } {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let repeated = false
+        for earlier in headers[..i] { if same_name(earlier.name, h.name) { repeated = true } }
+        request = if repeated { request.with_added_header(h.name, h.value)? } else { request.with_header(h.name, h.value)? }
+    }
+    request
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+priv fn without_header(headers: [Header], name: str) -> Vec<Header> { [h.clone() for h in headers if !same_name(h.name, name)] }
+
+/// Whether the client refused the request itself. It may also refuse where a redirect leads, after sending it.
+priv fn is_invalid(kind: http.RequestError, may_redirect: bool, cleartext: bool) -> bool {
+    match kind {
+        .InvalidHeader { .. } => true,
+        .InvalidUrl { .. } => !may_redirect,
+        .Insecure => !may_redirect || cleartext,
+        .Tls { kind: .Disabled, .. } => !may_redirect || !cleartext,
+        _ => false,
+    }
+}
+
+/// False only for what is certain to come before the request. A TLS connection can also break after it, and a
+/// client that follows redirects may hit a TLS error on a later hop without demoting it.
+priv fn maybe_sent(kind: http.RequestError, may_redirect: bool) -> bool {
+    match kind {
+        .Connect { .. } | .Dns { .. } => false,
+        .Tls { kind: .Disabled | .BadCert | .UnknownCa | .HostnameMismatch | .Expired, .. } => may_redirect,
+        .Timeout { phase } => phase != http.TimeoutPhase.Connect,
+        _ => true,
+    }
+}
+
+/// `text` as one segment of a path, even if it has a `/`.
+priv fn segment(text: str) -> str {
+    // On the way to Restate, a proxy may resolve these. Escaping stops only those that don't decode first.
+    if text == "." { return "%2E" }
+    if text == ".." { return "%2E%2E" }
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+fn Target.ingress_path(t: Target, verb: str) -> str {
+    let out = "/restate"
+    if t.scope is .Some(scope) { out.push("/scope/${segment(scope)}") }
+    out.push("/${verb}/${segment(t.service)}")
+    if t.key is .Some(key) { out.push("/${segment(key)}") }
+    out.push("/${segment(t.handler)}")
+    out
+}
+
+fn Target.ingress_headers(t: Target) -> Vec<Header> {
+    let out = t.headers.clone()
+    // Each has one value, so it replaces a plain header of that name.
+    for (name, value) in [("idempotency-key", t.idempotency_key.clone()), ("x-restate-limit-key", t.limit_key.clone())] {
+        if value is .Some(key) {
+            out = without_header(out, name)
+            out.push(Header { name: name.clone(), value: key.clone() })
+        }
+    }
+    out
+}
+
+priv fn InvocationRef.ingress_json(invocation: InvocationRef) -> str fails { IngressError } {
+    match invocation {
+        .Id { id } => "{\"target\":\"invocation\",\"invocationId\":${std.json.encode<str>(id)}}",
+        .Target { target } => target.ingress_json()?,
+    }
+}
+
+/// Names the invocation `t` already started.
+fn Target.ingress_json(t: Target) -> str fails { IngressError } {
+    let out = match (t.idempotency_key, t.key) {
+        (.Some(once), _) => {
+            let out = "{\"target\":\"idempotentInvocation\",\"service\":${std.json.encode<str>(t.service)},\"handler\":${std.json.encode<str>(t.handler)},\"idempotencyKey\":${std.json.encode<str>(once)}"
+            if t.key is .Some(key) { out.push(",\"key\":${std.json.encode<str>(key)}") }
+            out
+        },
+        (.None, .Some(key)) if t.is_run =>
+            "{\"target\":\"workflow\",\"workflowName\":${std.json.encode<str>(t.service)},\"workflowKey\":${std.json.encode<str>(key)}",
+        _ => fail .Invalid { message: "only a workflow's `run` or a target with an idempotency key names an invocation" },
+    }
+    if t.scope is .Some(scope) { out.push(",\"scope\":${std.json.encode<str>(scope)}") }
+    out.push("}")
+    out
+}
+
+/// The body of a successful answer.
+priv fn answered(got: WireResponse) -> Vec<u8> fails { IngressError } {
+    let good = got.status >= 200 && got.status < 300
+    if good && got.source() is .None { return got.body.clone() }
+    let answer = json_object(got.body)
+    // Something other than Restate may answer too, such as a proxy.
+    let message = text_field(answer, "message") ?? std.text.from_utf8_lossy(got.body)
+    if !got.is_failed_handler(answer) { fail .Refused { code: got.status, message } }
+    fail .Terminal { code: failure_code(answer) ?? got.status, message, metadata: parse_metadata(answer) }
+}
+
+priv fn decode_status(body: [u8]) -> InvocationStatus fails { IngressError } {
+    let answer = json_object(body)
+    match text_field(answer, "stage") ?? "" {
+        "created" => .Created,
+        "started" => .Started,
+        "completed" => match field(answer, "error") {
+            .None | .Some(std.json.Value.Null) => .Succeeded,
+            .Some(err) => {
+                let .Some(code) = failure_code(err) else {
+                    fail .BadReply { message: "Restate reported a failed invocation without a valid code" }
+                }
+                let .Some(message) = text_field(err, "message") else {
+                    fail .BadReply { message: "Restate reported a failed invocation without a message" }
+                }
+                .Failed { code, message, metadata: parse_metadata(err) }
+            },
+        },
+        other => fail .BadReply { message: "Restate reported an unknown invocation stage: `${other}`" },
+    }
+}
+
+priv fn parse_metadata(object: std.json.Value) -> Vec<(str, str)> {
+    let metadata: Vec<(str, str)> = []
+    if field(object, "metadata") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() { metadata.push((keys[i].clone(), values[i].as_str() ?? "")) }
+    }
+    metadata
+}
+
+/// Whose failure this is, which only failures say. The status can't tell: it is the code that the handler
+/// failed with, even 200, or 500 if HTTP has no such status.
+priv fn WireResponse.source(got: WireResponse) -> Option<str> {
+    for h in got.headers { if h.name == "x-restate-error-source" { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Whether the handler failed, rather than Restate. A proxy may have dropped the header, so the body counts too.
+priv fn WireResponse.is_failed_handler(got: WireResponse, answer: std.json.Value) -> bool {
+    (got.source() ?? text_field(answer, "source") ?? "") == "invocation"
+}
+
+priv fn failure_code(answer: std.json.Value) -> Option<u16> {
+    let .Some(code) = field(answer, "code") else { return .None }
+    let .Some(n) = code.as_u64() else { return .None }
+    if n > std.u16.MAX.to_u64() { .None } else { .Some(n.to_u16()) }
+}
+
+priv fn json_object(body: [u8]) -> std.json.Value { std.json.decode_bytes<std.json.Value>(body) ?? .Null }
+
+priv fn field(object: std.json.Value, name: str) -> Option<std.json.Value> {
+    try { .Some(object.get(name)?) } catch { NotFound => .None }
+}
+
+priv fn text_field(object: std.json.Value, name: str) -> Option<str> {
+    match field(object, name) { .Some(value) => value.as_str(), .None => .None }
+}

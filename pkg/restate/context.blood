@@ -310,6 +310,7 @@ pub fn Context.sleep(mut ctx: Context, d: std.time.Duration) needs { Runtime } f
 // ── Calls ───────────────────────────────────────────────────────────────────────────────────
 
 /// Which handler to call, and how.
+@derive(Eq, Show)
 pub struct Target {
     pub service: str,
     pub handler: str,

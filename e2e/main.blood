@@ -18,6 +18,8 @@ pub shareable service Suite {
     @restate.options(inactivity_timeout: "10m")
     fn doze(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
     fn terminal(mut ctx: restate.Context) -> str fails { restate.Error };
+    /// Fails with `code`, and has no output that could show it.
+    fn fails_with(mut ctx: restate.Context, code: u16) fails { restate.Error };
     /// Fails `n` times with a retryable error, then returns how many attempts ran.
     fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
     fn flaky_run(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
@@ -186,6 +188,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     fn terminal(mut _ctx: restate.Context) -> str fails { restate.Error } {
         fail restate.Error.Terminal { code: 418u16, message: "I'm a teapot" }
     }
+    fn fails_with(mut _ctx: restate.Context, code: u16) fails { restate.Error } { fail restate.Error.Terminal { code, message: "as asked" } }
     fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error } {
         let attempt = Tally.next(ctx.invocation_id())
         if attempt <= n { fail restate.Error.Retryable { message: "not yet", after_ms: .Some(10) } }
@@ -473,13 +476,20 @@ fn options() -> restate.Options needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("IDENTITY_KEY") { .Some(key) => o.with_identity_key(key), .None => o }
 }
 
-fn main() fails { std.sys.IoError } {
-    let tallies = std.sync.Mutex.new(std.Map<str, u64>.new())
-    provide {
-        std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
-        Tally.Live(move tallies),
-        Suite.Live, Suite.Bind, Tuned.Live, Tuned.Bind, Store.Live, Store.Bind, Approval.Live, Approval.Bind,
-    } {
-        restate.serve(options())?
+/// Serves the endpoint, or with `INGRESS_URL` set, calls a running one.
+fn main() -> u8 fails { std.sys.IoError } {
+    match provide { std.sys.Host } { std.sys.Env.var_non_empty("INGRESS_URL") } {
+        .Some(url) => provide { std.sys.Host } { check_all(url, std.sys.Env.var_non_empty("KEY") ?? "k") },
+        .None => {
+            let tallies = std.sync.Mutex.new(std.Map<str, u64>.new())
+            provide {
+                std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
+                Tally.Live(move tallies),
+                Suite.Live, Suite.Bind, Tuned.Live, Tuned.Bind, Store.Live, Store.Bind, Approval.Live, Approval.Bind,
+            } {
+                restate.serve(options())?
+            }
+            0u8
+        },
     }
 }

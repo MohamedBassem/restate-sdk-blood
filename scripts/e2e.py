@@ -330,6 +330,12 @@ def case_headers():
     eq(ok("Suite/headers", headers={"x-test": "yes"}), "yes")
 
 
+def case_ingress_client():
+    env = {**os.environ, "INGRESS_URL": f"http://127.0.0.1:{INGRESS}/", "KEY": key(), **({"SCOPES": "1"} if EXPERIMENTAL else {})}
+    got = subprocess.run([str(BINARY)], env=env, capture_output=True, text=True, timeout=60)
+    eq((got.returncode, got.stderr), (0, ""))
+
+
 def case_concurrency():
     k = key()
     with ThreadPoolExecutor(64) as pool:

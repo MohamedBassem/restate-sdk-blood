@@ -78,6 +78,8 @@ CLIENTS = PROBE + "".join(client(context, """
 """) for context in ["Context", *OFFERS])
 
 
+OUTSIDE = PROBE + "fn use_ingress() needs { restate.Ingress } fails { restate.IngressError } {\n    %s\n}\n"
+
 SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (CLIENTS, None),
     (PROBE + client("SharedObjectContext", "let _ = ctx.send_after(Probe.Target.ping(), std.time.seconds(1))?"), "type_mismatch"),
@@ -86,6 +88,19 @@ SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (PROBE + client("Context", 'let f = ctx.signal<str>("ready")?; let _ = ctx.id_of(f)?'), "trait_impl"),
     (PROBE + client("ObjectContext", "let c = ctx.start_call(Probe.Request.double(1))?; let n: str = ctx.wait(move c)?"), "type_mismatch"),
     (PROBE + client("ObjectContext", "ctx.base.sleep(std.time.millis(1))?"), "sealed_field_write"),
+    (OUTSIDE % """let n: i64 = restate.Ingress.call(Probe.Request.double(1))?
+    restate.Ingress.call(Probe.Request.ping())?
+    let sent = restate.Ingress.send(Probe.Request.double(n))?
+    let _: Option<i64> = restate.Ingress.peek(sent)?
+    let _: i64 = restate.Ingress.wait(sent)?
+    restate.Ingress.attach_unit(sent.id)?
+    let _: bool = restate.Ingress.peek_output_unit(sent.id)?
+    let _: restate.InvocationStatus = restate.Ingress.status(sent.id)?
+    provide { restate.Ingress.WithTimeout(std.time.seconds(1)) } {
+        let _: i64 = restate.Ingress.call(Probe.Request.double(1))?
+    }""", None),
+    (OUTSIDE % "let n: str = restate.Ingress.call(Probe.Request.double(1))?", "type_mismatch"),
+    (OUTSIDE % "let s = restate.Ingress.send(Probe.Request.double(1))?; let n: str = restate.Ingress.wait(s)?", "type_mismatch"),
     (service("Service", ("a", "Context")), None),
     (service("Object", ("a", "ObjectContext"), ("b", "SharedObjectContext")), None),
     (service("Workflow", ("run", "WorkflowContext"), ("b", "SharedWorkflowContext")), None),

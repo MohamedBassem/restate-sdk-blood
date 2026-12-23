@@ -233,6 +233,55 @@ let earlier = ctx.peek_output_target<str>(Payments.Target.charge().with_idempote
 
 Use `request.with_scope("tenant-1").with_limit_key("gold")` to place a call in a scope and select its concurrency limit. The receiving handler can read both values with `ctx.scope()` and `ctx.limit_key()`. Restate 1.8.1 needs `experimental-enable-vqueues` and `experimental-enable-protocol-v7` for this.
 
+## Call from outside Restate
+
+A web server, a command line tool or a test can call your handlers through Restate's ingress. `restate.Ingress` takes the same `T.Request.op(...)` as a context, so the input and the reply are typed there too. It needs neither `restate.Core` nor `restate.Runtime`, only Restate 1.8.
+
+```blood
+fn main() -> u8 {
+    provide { std.sys.Host, restate.Ingress.Live(restate.IngressOptions.url("http://localhost:8080")) } {
+        try {
+            let count = restate.Ingress.call(Counter.Request.add("ann", 1).with_idempotency_key("order-7"))?
+            std.sys.Stdio.eprintln("${count}")
+            0u8
+        } catch { err => { std.sys.Stdio.eprintln("${err}"); 1u8 } }
+    }
+}
+```
+
+| For | Use |
+| --- | --- |
+| Calls | `call`, `send`, `send_after` |
+| What `send` started | `wait`, `peek` |
+| Other running invocations | `attach`, `attach_unit`, `attach_target`, `attach_target_unit`, `peek_output`, `peek_output_unit`, `peek_output_target`, `peek_output_target_unit`, `status`, `status_target` |
+| Awakeables | `resolve_awakeable`, `reject_awakeable` |
+
+`send` returns once Restate has stored the request. Its result has the invocation's `id`, and `is_new`, which is false when an earlier request with the same idempotency or workflow key started it.
+
+```blood
+let signup = restate.Ingress.send(Signup.Request.run("ann", user))?
+let so_far = restate.Ingress.peek(signup)?    // .None while it runs
+let verified = restate.Ingress.wait(signup)?
+```
+
+A failure is a `restate.IngressError`: `Terminal` when the handler failed, `Refused` when Restate did, `Invalid` when the request couldn't be sent as it is (such as a bad header, URL, or target), `Unreachable` when no answer came, and `BadReply` when the answer has another type or exceeds `max_reply`. Nothing is retried for you. Use `err.is_retryable(idempotent)` to check whether repeating a request is safe and worth trying, passing `true` only when the request has an idempotency key, runs a workflow, or only reads.
+
+`IngressOptions` also has `with_bearer(token)`, `with_header`, `with_timeout` and `with_max_reply`. An answer over 64 MiB is a `BadReply` unless you raise that last one. To override the timeout for a single call or block without replacing the client or its connection pool, wrap it in `provide { restate.Ingress.WithTimeout(std.time.seconds(5)) } { ... }`.
+
+`Ingress.Live` opens a connection for each request and needs no task pool. For connection reuse in a web server, provide Blood's pooled `http.Client.Reactor` configured with `restate.Ingress.reactor_config()` alongside `Ingress.Over`:
+
+```blood
+provide {
+    std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+    http.Client.Reactor(restate.Ingress.reactor_config()),
+    restate.Ingress.Over(restate.IngressOptions.url("http://localhost:8080")),
+} { ... }
+```
+
+If the same program also calls third-party APIs through `http.Client`, nest `provide { http.Client.Live } { ... }` inside so external requests stay fail-closed while `Ingress.Over` keeps its own pooled reactor. In your own tests, provide a layer for `restate.Ingress` implementing `perform(op: restate.IngressOp, timeout: Option<std.time.Duration>)` directly in terms of targets and payloads without speaking HTTP.
+
+Inside a handler, call others through the context instead. Requests through the ingress aren't journaled, so a replay repeats them.
+
 ## Errors
 
 `restate.Error` has three variants.
@@ -284,7 +333,7 @@ CI runs these tests on Linux x86-64. It also builds both examples twice, first w
 
 `core/` compiles to a static library. It keeps each invocation's state machine behind a `u64` handle and does no I/O.
 
-In `pkg/restate`, `crew.blood` shares the process's threads out. `server.blood` gives each connection one, which owns the socket. It also takes requests in, so an attempt gets a thread only once it can run. The attempt then talks to its connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its thread until Restate answers, or until either side suspends the attempt, so handlers read as straight-line code.
+In `pkg/restate`, `crew.blood` shares the process's threads out. `server.blood` gives each connection one, which owns the socket. It also takes requests in, so an attempt gets a thread only once it can run. The attempt then talks to its connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. `ingress.blood` is the client for programs outside Restate. A call that has to wait blocks its thread until Restate answers, or until either side suspends the attempt, so handlers read as straight-line code.
 
 After changing the public methods of `Context` in `context.blood`, run `python3 scripts/forward.py` to regenerate `forward.blood`. The generated methods delegate to the same context and keep state and promise access specific to each handler kind.
 
