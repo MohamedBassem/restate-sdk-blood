@@ -30,9 +30,7 @@ layer Signup.Live: Signup needs { restate.Runtime, Mailer } {
         }?
 
         let entered = ctx.promise<str>("code")?
-        let deadline = ctx.timer(std.time.seconds(24 * 60 * 60))?
-        if ctx.wait_any([entered.handle(), deadline.handle()])? == 1 { return false }
-        ctx.wait(move entered)? == code
+        ctx.wait_timeout(move entered, std.time.seconds(24 * 60 * 60))? == .Some(code)
     }
 
     fn verify(mut ctx: restate.SharedWorkflowContext, code: str) fails { restate.Error } { ctx.resolve_promise("code", code)? }

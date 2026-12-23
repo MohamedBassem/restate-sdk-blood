@@ -41,10 +41,15 @@ pub fn SharedObjectContext.random_uuid(mut ctx: SharedObjectContext) -> str { ct
 pub fn WorkflowContext.random_uuid(mut ctx: WorkflowContext) -> str { ctx.base.random_uuid() }
 pub fn SharedWorkflowContext.random_uuid(mut ctx: SharedWorkflowContext) -> str { ctx.base.random_uuid() }
 
-pub fn ObjectContext.wait<T: std.Json>(mut ctx: ObjectContext, move f: Future<T>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T>(move f)? }
-pub fn SharedObjectContext.wait<T: std.Json>(mut ctx: SharedObjectContext, move f: Future<T>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T>(move f)? }
-pub fn WorkflowContext.wait<T: std.Json>(mut ctx: WorkflowContext, move f: Future<T>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T>(move f)? }
-pub fn SharedWorkflowContext.wait<T: std.Json>(mut ctx: SharedWorkflowContext, move f: Future<T>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T>(move f)? }
+pub fn ObjectContext.wait<T, S, D: ReplyDecoder<T>>(mut ctx: ObjectContext, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T, S, D>(move f)? }
+pub fn SharedObjectContext.wait<T, S, D: ReplyDecoder<T>>(mut ctx: SharedObjectContext, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T, S, D>(move f)? }
+pub fn WorkflowContext.wait<T, S, D: ReplyDecoder<T>>(mut ctx: WorkflowContext, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T, S, D>(move f)? }
+pub fn SharedWorkflowContext.wait<T, S, D: ReplyDecoder<T>>(mut ctx: SharedWorkflowContext, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T, S, D>(move f)? }
+
+pub fn ObjectContext.wait_timeout<T, S, D: ReplyDecoder<T>>(mut ctx: ObjectContext, move f: Future<T, S, D>, timeout: std.time.Duration) -> Option<T> needs { Runtime } fails { Error } { ctx.base.wait_timeout<T, S, D>(move f, timeout)? }
+pub fn SharedObjectContext.wait_timeout<T, S, D: ReplyDecoder<T>>(mut ctx: SharedObjectContext, move f: Future<T, S, D>, timeout: std.time.Duration) -> Option<T> needs { Runtime } fails { Error } { ctx.base.wait_timeout<T, S, D>(move f, timeout)? }
+pub fn WorkflowContext.wait_timeout<T, S, D: ReplyDecoder<T>>(mut ctx: WorkflowContext, move f: Future<T, S, D>, timeout: std.time.Duration) -> Option<T> needs { Runtime } fails { Error } { ctx.base.wait_timeout<T, S, D>(move f, timeout)? }
+pub fn SharedWorkflowContext.wait_timeout<T, S, D: ReplyDecoder<T>>(mut ctx: SharedWorkflowContext, move f: Future<T, S, D>, timeout: std.time.Duration) -> Option<T> needs { Runtime } fails { Error } { ctx.base.wait_timeout<T, S, D>(move f, timeout)? }
 
 pub fn ObjectContext.wait_unit(mut ctx: ObjectContext, move f: Future<()>) needs { Runtime } fails { Error } { ctx.base.wait_unit(move f)? }
 pub fn SharedObjectContext.wait_unit(mut ctx: SharedObjectContext, move f: Future<()>) needs { Runtime } fails { Error } { ctx.base.wait_unit(move f)? }
@@ -86,15 +91,15 @@ pub fn SharedObjectContext.sleep(mut ctx: SharedObjectContext, d: std.time.Durat
 pub fn WorkflowContext.sleep(mut ctx: WorkflowContext, d: std.time.Duration) needs { Runtime } fails { Error } { ctx.base.sleep(d)? }
 pub fn SharedWorkflowContext.sleep(mut ctx: SharedWorkflowContext, d: std.time.Duration) needs { Runtime } fails { Error } { ctx.base.sleep(d)? }
 
-pub fn ObjectContext.invoke<O, D: ReplyDecoder<O>>(mut ctx: ObjectContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.invoke<O, D>(request)? }
-pub fn SharedObjectContext.invoke<O, D: ReplyDecoder<O>>(mut ctx: SharedObjectContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.invoke<O, D>(request)? }
-pub fn WorkflowContext.invoke<O, D: ReplyDecoder<O>>(mut ctx: WorkflowContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.invoke<O, D>(request)? }
-pub fn SharedWorkflowContext.invoke<O, D: ReplyDecoder<O>>(mut ctx: SharedWorkflowContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.invoke<O, D>(request)? }
+pub fn ObjectContext.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: ObjectContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.call<O, D>(request)? }
+pub fn SharedObjectContext.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: SharedObjectContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.call<O, D>(request)? }
+pub fn WorkflowContext.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: WorkflowContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.call<O, D>(request)? }
+pub fn SharedWorkflowContext.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: SharedWorkflowContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } { ctx.base.call<O, D>(request)? }
 
-pub fn ObjectContext.start<O, D>(mut ctx: ObjectContext, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start<O, D>(request)? }
-pub fn SharedObjectContext.start<O, D>(mut ctx: SharedObjectContext, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start<O, D>(request)? }
-pub fn WorkflowContext.start<O, D>(mut ctx: WorkflowContext, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start<O, D>(request)? }
-pub fn SharedWorkflowContext.start<O, D>(mut ctx: SharedWorkflowContext, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start<O, D>(request)? }
+pub fn ObjectContext.start_call<O, D: std.Copy>(mut ctx: ObjectContext, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } { ctx.base.start_call<O, D>(request)? }
+pub fn SharedObjectContext.start_call<O, D: std.Copy>(mut ctx: SharedObjectContext, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } { ctx.base.start_call<O, D>(request)? }
+pub fn WorkflowContext.start_call<O, D: std.Copy>(mut ctx: WorkflowContext, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } { ctx.base.start_call<O, D>(request)? }
+pub fn SharedWorkflowContext.start_call<O, D: std.Copy>(mut ctx: SharedWorkflowContext, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } { ctx.base.start_call<O, D>(request)? }
 
 pub fn ObjectContext.send<O, D>(mut ctx: ObjectContext, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } { ctx.base.send<O, D>(request)? }
 pub fn SharedObjectContext.send<O, D>(mut ctx: SharedObjectContext, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } { ctx.base.send<O, D>(request)? }
@@ -106,10 +111,10 @@ pub fn SharedObjectContext.send_after<O, D>(mut ctx: SharedObjectContext, reques
 pub fn WorkflowContext.send_after<O, D>(mut ctx: WorkflowContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<O, D>(request, delay)? }
 pub fn SharedWorkflowContext.send_after<O, D>(mut ctx: SharedWorkflowContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<O, D>(request, delay)? }
 
-pub fn ObjectContext.id_of(mut ctx: ObjectContext, i: Invocation) -> str needs { Runtime } fails { Error } { ctx.base.id_of(i)? }
-pub fn SharedObjectContext.id_of(mut ctx: SharedObjectContext, i: Invocation) -> str needs { Runtime } fails { Error } { ctx.base.id_of(i)? }
-pub fn WorkflowContext.id_of(mut ctx: WorkflowContext, i: Invocation) -> str needs { Runtime } fails { Error } { ctx.base.id_of(i)? }
-pub fn SharedWorkflowContext.id_of(mut ctx: SharedWorkflowContext, i: Invocation) -> str needs { Runtime } fails { Error } { ctx.base.id_of(i)? }
+pub fn ObjectContext.id_of<H: InvocationHandle>(mut ctx: ObjectContext, handle: H) -> str needs { Runtime } fails { Error } { ctx.base.id_of<H>(handle)? }
+pub fn SharedObjectContext.id_of<H: InvocationHandle>(mut ctx: SharedObjectContext, handle: H) -> str needs { Runtime } fails { Error } { ctx.base.id_of<H>(handle)? }
+pub fn WorkflowContext.id_of<H: InvocationHandle>(mut ctx: WorkflowContext, handle: H) -> str needs { Runtime } fails { Error } { ctx.base.id_of<H>(handle)? }
+pub fn SharedWorkflowContext.id_of<H: InvocationHandle>(mut ctx: SharedWorkflowContext, handle: H) -> str needs { Runtime } fails { Error } { ctx.base.id_of<H>(handle)? }
 
 pub fn ObjectContext.cancel(mut ctx: ObjectContext, invocation_id: str) needs { Runtime } fails { Error } { ctx.base.cancel(invocation_id)? }
 pub fn SharedObjectContext.cancel(mut ctx: SharedObjectContext, invocation_id: str) needs { Runtime } fails { Error } { ctx.base.cancel(invocation_id)? }

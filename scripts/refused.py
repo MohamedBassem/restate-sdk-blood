@@ -64,11 +64,13 @@ def client(context, body):
 CLIENTS = PROBE + "".join(client(context, """
     let _ = ctx.invocation_id()
     ctx.sleep(std.time.millis(1))?
-    let n: i64 = ctx.invoke(Probe.Request.double(1))?
-    let c: restate.Call<i64> = ctx.start(Probe.Request.double(n))?
-    let response = c.response
-    let _ = ctx.wait(move response)?
-    ctx.invoke(Probe.Request.ping())?
+    let n: i64 = ctx.call(Probe.Request.double(1))?
+    let c: restate.Future<i64, restate.Invocation> = ctx.start_call(Probe.Request.double(n))?
+    let _ = ctx.id_of(c)?
+    let doubled: i64 = ctx.wait(move c)?
+    let ping = ctx.start_call(Probe.Request.ping())?
+    let done: Option<()> = ctx.wait_timeout(move ping, std.time.seconds(1))?
+    ctx.call(Probe.Request.ping())?
     let sent: restate.Invocation = ctx.send(Probe.Request.ping())?
     let _ = ctx.id_of(sent)?
     let later: restate.Invocation = ctx.send_after(Probe.Request.ping(), std.time.seconds(1))?
@@ -80,7 +82,9 @@ SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (CLIENTS, None),
     (PROBE + client("SharedObjectContext", "let _ = ctx.send_after(Probe.Target.ping(), std.time.seconds(1))?"), "type_mismatch"),
     (PROBE + client("Context", 'let _ = Probe.Request.double("wrong")'), "type_mismatch"),
-    (PROBE + client("WorkflowContext", "let n: str = ctx.invoke(Probe.Request.double(1))?"), "type_mismatch"),
+    (PROBE + client("WorkflowContext", "let n: str = ctx.call(Probe.Request.double(1))?"), "type_mismatch"),
+    (PROBE + client("Context", 'let f = ctx.signal<str>("ready")?; let _ = ctx.id_of(f)?'), "trait_impl"),
+    (PROBE + client("ObjectContext", "let c = ctx.start_call(Probe.Request.double(1))?; let n: str = ctx.wait(move c)?"), "type_mismatch"),
     (PROBE + client("ObjectContext", "ctx.base.sleep(std.time.millis(1))?"), "sealed_field_write"),
     (service("Service", ("a", "Context")), None),
     (service("Object", ("a", "ObjectContext"), ("b", "SharedObjectContext")), None),

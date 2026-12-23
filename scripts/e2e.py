@@ -193,6 +193,14 @@ def case_names_like_routes():
     eq(ok("Suite/discover", timeout=8), "discovered")
 
 
+def case_wait_timeout():
+    eq(ok("Suite/timed_call", 20), "napped 20")
+    # The timeout outlasts the server's 300 ms inactivity window, forcing replay.
+    eq(ok("Suite/timed_call", 3000), None)
+    status, got = call("Suite/timed_call", -20)
+    eq((status, got["message"]), (500, "no nap of -20"))
+
+
 def case_peek_nothing():
     eq(ok("Suite/peek_nothing"), [True, True])
 

@@ -66,6 +66,7 @@ pub shareable service Suite {
     /// Reads no input for `ms`.
     fn busy(mut ctx: restate.Context, ms: i64) fails { restate.Error };
     fn rest(mut ctx: restate.Context) fails { restate.Error };
+    fn timed_call(mut ctx: restate.Context, ms: i64) -> Option<str> fails { restate.Error };
 }
 
 /// Its settings show up in the admin API.
@@ -160,7 +161,7 @@ fn note(move got: Result<str, restate.Error>, mut out: Vec<str>) fails { restate
 layer Tuned.Live: Tuned needs { restate.Runtime } {
     fn hopeless(mut _ctx: restate.Context) fails { restate.Error } { fail restate.Error.retryable("never") }
     fn hidden(mut _ctx: restate.Context) -> str fails { restate.Error } { "found" }
-    fn reveals(mut ctx: restate.Context) -> str fails { restate.Error } { ctx.invoke(Tuned.Request.hidden())? }
+    fn reveals(mut ctx: restate.Context) -> str fails { restate.Error } { ctx.call(Tuned.Request.hidden())? }
 }
 
 layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
@@ -168,8 +169,8 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     fn nothing(mut _ctx: restate.Context) fails { restate.Error } {}
     fn renamed(mut _ctx: restate.Context) -> str fails { restate.Error } { "ok" }
     fn blob(mut ctx: restate.Context, text: str) -> str fails { restate.Error } {
-        ctx.invoke(Store.Request.put("blob", text))?
-        ctx.invoke(Store.Request.get("blob"))? ?? ""
+        ctx.call(Store.Request.put("blob", text))?
+        ctx.call(Store.Request.get("blob"))? ?? ""
     }
     fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } {
         ctx.sleep(std.time.millis(ms))?
@@ -210,15 +211,12 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         seen == "${id}/${n}" && id.len() == 36
     }
     fn fan_out(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error } {
-        let calls: Vec<restate.Call<i64>> = []
-        for i in 0..n { calls.push(ctx.start(Store.Request.add("fan-${ctx.invocation_id()}-${i}", i))?) }
-        let handles: Vec<restate.Handle> = [c.response.handle() for c in calls]
+        let calls: Vec<restate.Future<i64, restate.Invocation>> = []
+        for i in 0..n { calls.push(ctx.start_call(Store.Request.add("fan-${ctx.invocation_id()}-${i}", i))?) }
+        let handles: Vec<restate.Handle> = [c.handle() for c in calls]
         ctx.wait_all(handles)?
         let sum: i64 = 0
-        for c in move calls {
-            let response = c.response
-            sum += ctx.wait<i64>(move response)?
-        }
+        for c in move calls { sum += ctx.wait(move c)? }
         sum
     }
     fn race(mut ctx: restate.Context) -> u64 fails { restate.Error } {
@@ -226,8 +224,12 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         let fast = ctx.timer(std.time.millis(50))?
         ctx.wait_any([slow.handle(), fast.handle()])?
     }
+    fn timed_call(mut ctx: restate.Context, ms: i64) -> Option<str> fails { restate.Error } {
+        let call = ctx.start_call(Suite.Request.nap_or_fail(ms))?
+        ctx.wait_timeout(move call, std.time.millis(800))?
+    }
     fn catches(mut ctx: restate.Context) -> str fails { restate.Error } {
-        let got = try ctx.invoke(Suite.Request.terminal())
+        let got = try ctx.call(Suite.Request.terminal())
         match got {
             .Ok(v) => v,
             .Err(restate.Error.Terminal { code, message }) => "${code} ${message}",
@@ -235,19 +237,18 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         }
     }
     fn call_unit(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error } {
-        let _ = ctx.invoke(Store.Request.add(key, 7))?
-        ctx.invoke(Store.Request.wipe(key))?
-        ctx.invoke(Store.Request.count(key))?
+        let _ = ctx.call(Store.Request.add(key, 7))?
+        ctx.call(Store.Request.wipe(key))?
+        ctx.call(Store.Request.count(key))?
     }
     fn dynamic(mut ctx: restate.Context, key: str) -> str fails { restate.Error } {
         let put = restate.Target.object("Store", key, "put")
-        ctx.invoke(restate.Request.unit<str>(put, "stored"))?
+        ctx.call(restate.Request.unit<str>(put, "stored"))?
         let get = restate.Target.object("Store", key, "get")
-        let call = ctx.start(restate.Request.from_bytes<Option<str>>(move get, []))?
-        let response = call.response
-        let value = ctx.wait(move response)? ?? "missing"
+        let call = ctx.start_call(restate.Request.from_bytes<Option<str>>(move get, []))?
+        let value = ctx.wait(move call)? ?? "missing"
         let headers = restate.Target.service("Suite", "headers")
-        ctx.invoke(restate.Request.from_bytes<str>(move headers, []).with_header("x-test", value))?
+        ctx.call(restate.Request.from_bytes<str>(move headers, []).with_header("x-test", value))?
     }
     fn send_later(mut ctx: restate.Context, key: str) -> str fails { restate.Error } {
         let _ = ctx.send(Store.Request.add(key, 1))?
@@ -255,11 +256,10 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         ctx.id_of(sent)?
     }
     fn cancels(mut ctx: restate.Context) -> str fails { restate.Error } {
-        let c = ctx.start(Suite.Request.nap(600_000))?
-        let id = ctx.id_of(c.invocation())?
+        let c = ctx.start_call(Suite.Request.nap(600_000))?
+        let id = ctx.id_of(c)?
         ctx.cancel(id)?
-        let response = c.response
-        let got = try ctx.wait<str>(move response)
+        let got = try ctx.wait(move c)
         match got {
             .Ok(v) => v,
             .Err(restate.Error.Terminal { code, message }) => "${code} ${message}",
@@ -275,13 +275,13 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     fn idempotent(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error } {
         let target = restate.Target.object("Store", key, "add").with_idempotency_key("only-once")
         let request = restate.Request.json<i64, i64>(target, 5)
-        let first = ctx.invoke(request)?
-        let second = ctx.invoke(request)?
+        let first = ctx.call(request)?
+        let second = ctx.call(request)?
         first + second
     }
     fn awakeable(mut ctx: restate.Context, key: str) -> str fails { restate.Error } {
         let a = ctx.awakeable<str>()?
-        ctx.invoke(Store.Request.put(key, a.id))?
+        ctx.call(Store.Request.put(key, a.id))?
         let result = a.result
         ctx.wait(move result)?
     }
@@ -304,37 +304,33 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         }?
     }
     fn looks_twice(mut ctx: restate.Context, key: str) -> Vec<bool> fails { restate.Error } {
-        let c = ctx.start(Store.Request.add(key, 4))?
-        let first = ctx.id_of(c.invocation())?
-        let same_id = first == ctx.id_of(c.invocation())?
+        let c = ctx.start_call(Store.Request.add(key, 4))?
+        let first = ctx.id_of(c)?
+        let same_id = first == ctx.id_of(c)?
         let t = ctx.timer(std.time.millis(20))?
         ctx.wait_timer(t)?
         ctx.wait_timer(t)?
-        let done = c.response.handle()
-        let response = c.response
-        let four = ctx.wait<i64>(move response)?
+        let done = c.handle()
+        let four = ctx.wait(move c)?
         ctx.wait_all([done, t.handle()])?
         ctx.wait_all_ok([done, t.handle()])?
         [same_id, four == 4, ctx.wait_any([done])? == 0, ctx.wait_any_ok([done, t.handle()])? == .Some(0u64)]
     }
     fn any_ok(mut ctx: restate.Context, ms: Vec<i64>) -> Option<u64> fails { restate.Error } {
         let handles: Vec<restate.Handle> = []
-        for m in ms { handles.push(ctx.start(Suite.Request.nap_or_fail(m))?.response.handle()) }
+        for m in ms { handles.push(ctx.start_call(Suite.Request.nap_or_fail(m))?.handle()) }
         let first = ctx.wait_any_ok(handles)?
         // Asking again, once everything is in, must give the same answer to the same question.
         if first is .None { ctx.wait_all(handles)?; return ctx.wait_any_ok(handles)? }
         first
     }
     fn all_ok(mut ctx: restate.Context, ms: Vec<i64>) -> Vec<str> fails { restate.Error } {
-        let calls: Vec<restate.Call<str>> = []
-        for m in ms { calls.push(ctx.start(Suite.Request.nap_or_fail(m))?) }
-        let handles: Vec<restate.Handle> = [c.response.handle() for c in calls]
+        let calls: Vec<restate.Future<str, restate.Invocation>> = []
+        for m in ms { calls.push(ctx.start_call(Suite.Request.nap_or_fail(m))?) }
+        let handles: Vec<restate.Handle> = [c.handle() for c in calls]
         ctx.wait_all_ok(handles)?
         let out: Vec<str> = []
-        for c in move calls {
-            let response = c.response
-            out.push(ctx.wait<str>(move response)?)
-        }
+        for c in move calls { out.push(ctx.wait(move c)?) }
         out
     }
     fn nap_or_fail(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } { e2e.nap_or_fail(mut ctx, ms)? }
@@ -342,7 +338,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         let _ = ctx.send(Approval.Request.run(key))?
         let run = Approval.Target.run(key)
         let early = ctx.peek_output_target<str>(run)?
-        ctx.invoke(Approval.Request.approve(key, "bob"))?
+        ctx.call(Approval.Request.approve(key, "bob"))?
         let result = ctx.attach_target<str>(run)?
         let got = ctx.wait(move result)?
         [early, .Some(got), ctx.peek_output_target<str>(restate.Target.workflow("Approval", key))?]
@@ -360,7 +356,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         ctx.wait(move result)?
     }
     fn listen(mut ctx: restate.Context, key: str) -> Vec<str> fails { restate.Error } {
-        ctx.invoke(Store.Request.put(key, ctx.invocation_id()))?
+        ctx.call(Store.Request.put(key, ctx.invocation_id()))?
         let first = ctx.signal<str>("news")?
         let second = ctx.signal<str>("news")?
         let end = ctx.signal<str>("end")?
@@ -383,7 +379,7 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         fail restate.Error.Terminal { code: 409u16, message: "taken", metadata: [("by", "ann"), ("since", "monday")] }
     }
     fn metadata(mut ctx: restate.Context) -> Vec<str> fails { restate.Error } {
-        let got = try { ctx.invoke(Suite.Request.declines())?; "fine" }
+        let got = try { ctx.call(Suite.Request.declines())?; "fine" }
         let out: Vec<str> = []
         note(move got, mut out)?
         declined_run(mut ctx, mut out)?
@@ -391,18 +387,17 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     }
     fn scoped(mut ctx: restate.Context, scope: str) -> Vec<Option<str>> fails { restate.Error } {
         let request = Suite.Request.scope_is().with_scope(scope).with_limit_key("gold")
-        ctx.invoke(request)?
+        ctx.call(request)?
     }
     fn scope_is(mut ctx: restate.Context) -> Vec<Option<str>> fails { restate.Error } { [ctx.scope(), ctx.limit_key()] }
     fn health(mut _ctx: restate.Context) -> str fails { restate.Error } { "healthy" }
     fn discover(mut _ctx: restate.Context) -> str fails { restate.Error } { "discovered" }
     fn rest(mut ctx: restate.Context) fails { restate.Error } { ctx.sleep(std.time.millis(400))? }
     fn peek_nothing(mut ctx: restate.Context) -> Vec<bool> fails { restate.Error } {
-        let c = ctx.start(Suite.Request.rest())?
-        let id = ctx.id_of(c.invocation())?
+        let c = ctx.start_call(Suite.Request.rest())?
+        let id = ctx.id_of(c)?
         let early = ctx.peek_output<Option<bool>>(id)? is .None
-        let response = c.response
-        ctx.wait_unit(move response)?
+        ctx.wait(move c)?
         [early, ctx.peek_output<Option<bool>>(id)? is .Some(_)]
     }
     fn winners(mut ctx: restate.Context) -> Vec<u64> fails { restate.Error } {
@@ -420,20 +415,19 @@ layer Store.Live: Store needs { restate.Runtime } {
     fn forward(mut ctx: restate.ObjectContext, other: str) -> i64 fails { restate.Error } {
         let delta = ctx.run<i64>("delta") { 2i64 }?
         let request = Store.Request.add(other, delta).with_idempotency_key(ctx.invocation_id())
-        let first = ctx.invoke(request)?
+        let first = ctx.call(request)?
         ctx.set("n", first)?
         ctx.sleep(std.time.millis(700))?
-        let _ = ctx.invoke(request)?
+        let _ = ctx.call(request)?
         let sent = ctx.send(Store.Request.put(other, ctx.key()))?
         let id = ctx.id_of(sent)?
         let done = ctx.attach<()>(id)?
         ctx.wait_unit(move done)?
-        ctx.invoke(Store.Request.count(other))?
+        ctx.call(Store.Request.count(other))?
     }
     fn read_other(mut ctx: restate.SharedObjectContext, other: str) -> i64 fails { restate.Error } {
-        let call = ctx.start(Store.Request.count(other))?
-        let response = call.response
-        ctx.wait(move response)?
+        let call = ctx.start_call(Store.Request.count(other))?
+        ctx.wait(move call)?
     }
     fn add(mut ctx: restate.ObjectContext, n: i64) -> i64 fails { restate.Error } {
         let next = (ctx.get<i64>("n")? ?? 0) + n

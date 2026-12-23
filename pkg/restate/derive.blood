@@ -13,7 +13,7 @@
 /// JSON, so their types need `std.Json`. The derive writes, for a service `T`:
 ///
 /// - `layer T.Bind`: adds it to the [[Dispatch]] chain that [[serve]] runs.
-/// - `T.Request.op(input)`: builds a typed [[Request]] for `invoke`, `start`, `send` or `send_after`.
+/// - `T.Request.op(input)`: builds a typed [[Request]] for `call`, `start_call`, `send` or `send_after`.
 /// - `T.Target.op()`: names a handler for [[Context.attach_target]] or [[Context.peek_output_target]].
 ///
 /// For an object or workflow, both builders take the key first.

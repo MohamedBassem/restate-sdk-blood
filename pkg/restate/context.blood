@@ -60,15 +60,17 @@ pub fn Context.random_uuid(mut ctx: Context) -> str {
 
 /// A durable operation in flight, decoding to `T`. Pass it to [[Context.wait]], or combine several
 /// with [[Context.wait_any]] and [[Context.wait_all]].
-pub struct Future<T> {
+/// A call also carries its [[Invocation]] and the request's reply decoder.
+pub struct Future<T, S = (), D = JsonReply<T>> {
     priv handle: u32,
-    priv shape: Option<T>,
+    priv source: S,
+    priv decoder: D,
 }
 
-priv fn future<T>(handle: u32) -> Future<T> { Future { handle, shape: .None } }
+priv fn future<T>(handle: u32) -> Future<T> { Future { handle, source: (), decoder: JsonReply {} } }
 
 /// The untyped handle [[Context.wait_any]] and [[Context.wait_all]] take.
-pub fn Future.handle<T>(f: Future<T>) -> Handle { Handle { raw: f.handle } }
+pub fn Future.handle<T, S, D>(f: Future<T, S, D>) -> Handle { Handle { raw: f.handle } }
 
 @derive(Copy, Eq)
 pub struct Handle { priv raw: u32 }
@@ -196,11 +198,23 @@ priv fn decode_present<T: std.Json>(move got: Outcome) -> Option<T> fails { Erro
 }
 
 /// Waits for `f` and returns its value; a failed operation fails `.Terminal`.
-pub fn Context.wait<T: std.Json>(mut ctx: Context, move f: Future<T>) -> T needs { Runtime } fails { Error } {
-    decode_outcome<T>(ctx.consume(f.handle)?)?
+pub fn Context.wait<T, S, D: ReplyDecoder<T>>(mut ctx: Context, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } {
+    decode_with<T, D>(f.decoder, ctx.consume(f.handle)?)?
 }
 
-/// [[Context.wait]] for a handler that returns nothing.
+/// Waits up to `timeout` for a value. A timeout returns `.None` and leaves the operation running.
+/// A failed operation still raises its error. If both are ready, the operation wins.
+pub fn Context.wait_timeout<T, S, D: ReplyDecoder<T>>(mut ctx: Context, move f: Future<T, S, D>, timeout: std.time.Duration) -> Option<T>
+    needs { Runtime } fails { Error } {
+    let deadline = ctx.timer(timeout)?
+    if ctx.wait_any([f.handle(), deadline.handle()])? == 0 {
+        return .Some(ctx.wait(move f)?)
+    }
+    ctx.wait_timer(deadline)?
+    .None
+}
+
+/// Waits for an untyped empty result, for example from `ctx.attach<()>(id)`.
 pub fn Context.wait_unit(mut ctx: Context, move f: Future<()>) needs { Runtime } fails { Error } {
     let _ = ctx.consume(f.handle)?
 }
@@ -366,7 +380,7 @@ priv fn encode_id(invocation_id: str) -> std.bytes.Bytes {
 }
 
 /// A typed, unsent call built by a generated `T.Request` function. Its input is already encoded.
-/// The derive picks the decoder so handlers returning `()` can use the same [[Context.invoke]].
+/// The derive picks the decoder so handlers returning `()` can use the same [[Context.call]].
 pub struct Request<O, D = JsonReply<O>> {
     priv target: Target,
     priv input: Vec<u8>,
@@ -393,12 +407,15 @@ pub fn Request.unit_from_bytes(move target: Target, move input: Vec<u8>) -> Requ
     Request { target, input, decoder: UnitReply {} }
 }
 
-/// How [[Context.invoke]] reads the result. Blood has no `std.Json` implementation for `()`.
+/// How [[Context.call]] reads the result. Blood has no `std.Json` implementation for `()`.
 pub trait ReplyDecoder<O> {
     fn decode_reply(decoder: Self, bytes: [u8]) -> O from {} fails { Error };
 }
 
+@derive(Copy)
 pub struct JsonReply<O> {}
+
+@derive(Copy)
 pub struct UnitReply {}
 
 impl<O: std.Json> ReplyDecoder<O> for JsonReply<O> {
@@ -433,23 +450,18 @@ pub fn Request.with_limit_key<O, D>(move r: Request<O, D>, key: str) -> Request<
 }
 
 /// Calls a handler and waits for its typed response, including a successful empty response.
-pub fn Context.invoke<O, D: ReplyDecoder<O>>(mut ctx: Context, request: Request<O, D>) -> O needs { Runtime } fails { Error } {
-    let call = ctx.start(request)?
-    decode_with<O, D>(request.decoder, ctx.consume(call.response.handle)?)?
+pub fn Context.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: Context, request: Request<O, D>) -> O needs { Runtime } fails { Error } {
+    let call = ctx.start_call(request)?
+    ctx.wait(move call)?
 }
 
-/// A request in flight, whose callee has an invocation id of its own.
-pub struct Call<O> {
-    id: u32,
-    pub response: Future<O>,
-}
-
-/// Starts a typed request. Wait on its response later with [[Context.wait]] or [[Context.wait_unit]].
-pub fn Context.start<O, D>(mut ctx: Context, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } {
+/// Starts a call without waiting. Pass it to [[Context.id_of]] for its invocation id or
+/// move it into [[Context.wait]] for the response, even when the handler returns nothing.
+pub fn Context.start_call<O, D: std.Copy>(mut ctx: Context, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } {
     let id: u32 = 0
     let result: u32 = 0
     ok(Runtime.call(ctx.vm.raw, request.target.encode(), request.input, mut id, mut result))?
-    Call { id, response: future<O>(result) }
+    Future { handle: result, source: Invocation { id }, decoder: request.decoder }
 }
 
 /// Sends a typed request without waiting for its response.
@@ -469,10 +481,22 @@ pub fn Context.send_after<O, D>(mut ctx: Context, request: Request<O, D>, delay:
 @derive(Copy)
 pub struct Invocation { priv id: u32 }
 
-pub fn Call.invocation<O>(c: Call<O>) -> Invocation { Invocation { id: c.id } }
+/// Calls and one-way sends both identify a running invocation.
+pub trait InvocationHandle {
+    fn invocation(handle: Self) -> Invocation from {};
+}
+
+impl InvocationHandle for Invocation {
+    fn invocation(handle: Invocation) -> Invocation { handle }
+}
+
+impl<T, D> InvocationHandle for Future<T, Invocation, D> {
+    fn invocation(handle: Future<T, Invocation, D>) -> Invocation { handle.source }
+}
 
 /// The started invocation's id, for [[Context.cancel]] or [[Context.attach]].
-pub fn Context.id_of(mut ctx: Context, i: Invocation) -> str needs { Runtime } fails { Error } {
+pub fn Context.id_of<H: InvocationHandle>(mut ctx: Context, handle: H) -> str needs { Runtime } fails { Error } {
+    let i = handle.invocation()
     ctx.await_handle(i.id)?
     match ctx.settled.get_view(i.id) {
         .Some(Outcome.InvocationId { id }) => id.clone(),

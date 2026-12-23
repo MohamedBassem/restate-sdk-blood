@@ -73,7 +73,7 @@ Every context offers the same durable calls directly. For example, an object can
 fn remind(mut ctx: restate.ObjectContext, counter_key: str) needs { restate.Runtime } fails { restate.Error } {
     ctx.set("reminded", true)?
     ctx.sleep(std.time.seconds(60))?
-    let _ = ctx.invoke(Counter.Request.add(counter_key, 1))?
+    let _ = ctx.call(Counter.Request.add(counter_key, 1))?
 }
 ```
 
@@ -81,25 +81,27 @@ A handler takes its context and at most one input. Inputs and outputs travel as 
 
 ### Call another handler
 
-The derive generates `T.Bind` to register the service and `T.Request.op(...)` to build a typed request for each handler. Objects and workflows take the key first. Omit the input for handlers that take none. Building a request encodes the input. The context decides when to send it.
+The derive generates `T.Bind` to register the service and `T.Request.op(...)` to build a typed request for each handler. Objects and workflows take the key first. Omit the input for handlers that take none.
+
+Use `call` when you need the result and `send` for a one-way message. Both take the same request, much like the [Rust SDK](https://docs.rs/restate-sdk/latest/restate_sdk/context/struct.Request.html). In Blood the context runs the request, so building one only encodes its input.
 
 ```blood
-let count = ctx.invoke(Counter.Request.add("ann", 1))?
-let call = ctx.start(Counter.Request.get("bob"))?
+let count = ctx.call(Counter.Request.add("ann", 1))?
 let sent = ctx.send(Counter.Request.add("carol", 1))?
 let later = ctx.send_after(Counter.Request.add("dave", 1), std.time.seconds(60))?
-let response = call.response
-let bob = ctx.wait(move response)?
 ```
 
-- `invoke` waits and returns the handler's result. It also works for handlers that return nothing.
-- `start` returns a `Call` so you can wait later. Use `wait_unit` for a handler that returns nothing.
-- `send` sends a one-way message immediately.
-- `send_after` schedules a one-way message for delivery after a delay.
+For [concurrent calls](https://docs.restate.dev/develop/ts/concurrent-tasks), start the work before waiting for any result. Each `start_call` returns a durable future. Use `wait` even when the handler returns nothing.
 
-Both send methods return an `Invocation`. Use `ctx.id_of(sent)?` to get its invocation id.
+```blood
+let alice = ctx.start_call(Counter.Request.get("alice"))?
+let bob = ctx.start_call(Counter.Request.get("bob"))?
+let total = ctx.wait(move alice)? + ctx.wait(move bob)?
+```
 
-Requests support `with_header`, `with_idempotency_key`, `with_scope` and `with_limit_key`. For example, `ctx.invoke(Counter.Request.add("ann", 1).with_idempotency_key("order-7"))?` deduplicates calls with that key.
+Both calls and sends have an invocation id. Use `ctx.id_of(bob)?` before moving the future into `wait`, or `ctx.id_of(sent)?` for a one-way send. You can use that id to cancel the invocation or attach to it later.
+
+Requests support `with_header`, `with_idempotency_key`, `with_scope` and `with_limit_key`. For example, `ctx.call(Counter.Request.add("ann", 1).with_idempotency_key("order-7"))?` deduplicates calls with that key.
 
 The derive also generates `T.Target.op(...)` for attaching to a running invocation or checking its output.
 
@@ -110,7 +112,7 @@ When you know the service and handler names at runtime, build a request from a `
 ```blood
 let target = restate.Target.object("Counter", "ann", "add")
 let request = restate.Request.json<i64, i64>(target, 1)
-let count = ctx.invoke(request)?
+let count = ctx.call(request)?
 ```
 
 Use `Request.unit<I>(target, input)` for a handler that returns nothing. For already encoded input, use `Request.from_bytes<O>(move target, move bytes)` or `Request.unit_from_bytes(move target, move bytes)`. Pass `[]` for a handler that takes no input.
@@ -153,12 +155,12 @@ A time is a number and `ms`, `s`, `m`, `h` or `d`. Mistakes are compile errors. 
 | --- | --- |
 | Side effects | `run`, `run_result`, `run_result_with` |
 | Time | `sleep`, `timer` |
-| Other handlers | `invoke`, `start`, `send`, `send_after` |
+| Other handlers | `call`, `start_call`, `send`, `send_after` |
 | Invocation ids and cancellation | `id_of`, `cancel` |
 | Running invocations | `attach`, `attach_target`, `peek_output`, `peek_output_target` |
 | Outside events | `awakeable`, `resolve_awakeable`, `reject_awakeable` |
 | Messages to a running handler | `signal`, `resolve_signal`, `reject_signal` |
-| Waiting for one | `wait`, `wait_unit`, `wait_timer` |
+| Waiting for one | `wait`, `wait_timeout`, `wait_unit`, `wait_timer` |
 | Waiting for several | `wait_any`, `wait_any_ok`, `wait_all`, `wait_all_ok` |
 | Repeatable randomness | `random_u64`, `random_uuid` |
 
@@ -178,12 +180,20 @@ let receipt = ctx.run_result_with<str>("charge", restate.RetryPolicy.attempts(5)
 
 If the closure fails with a `Retryable` that has an `after_ms`, the next try waits that long instead of what the policy says. The policy's limits still apply.
 
-`wait_any` and `wait_all` count a failed call as done. `wait_any_ok` waits for the first success, and returns `.None` when everything failed. `wait_all_ok` stops at the first failure and raises it. If several calls are already done when you ask, `wait_any` and `wait_any_ok` pick the one that comes first in your list, not the one that finished first.
-
-`attach` waits for the result of an invocation that is already running, and `peek_output` returns `.None` while it runs. For a handler that returns nothing, peek with `Option<bool>` as the type and check for `.Some(_)`. Both take an invocation id. With a target you can name a workflow by its key, or a call by its idempotency key:
+Use `wait_timeout` to bound a wait on a call, workflow promise, signal or awakeable result. It returns `.Some(value)` on success and `.None` if the timer wins. Failures still propagate through `?`. A timeout leaves the underlying operation running.
 
 ```blood
-let result = ctx.attach_target<str>(Signup.Target.run("ann"))?
+let entered = ctx.promise<str>("code")?
+let verified = ctx.wait_timeout(move entered, std.time.seconds(24 * 60 * 60))? == .Some(code)
+```
+
+Pass `[alice.handle(), bob.handle()]` to a group wait. You can still move each future into `wait` to read its value. `wait_any` and `wait_all` count a failed call as done. `wait_any_ok` waits for the first success, and returns `.None` when everything failed. `wait_all_ok` stops at the first failure and raises it. If several calls are already done when you ask, `wait_any` and `wait_any_ok` pick the one that comes first in your list, not the one that finished first.
+
+`attach` returns a future for an existing invocation. Use `wait` to get its result, or `wait_unit` for `attach<()>` when the handler returns nothing. `peek_output` returns `.None` while the invocation runs. For an empty reply, peek with `Option<bool>` as the type and check for `.Some(_)`. Both operations take an invocation id. With a target you can name a workflow by its key, or a call by its idempotency key.
+
+```blood
+let result = ctx.attach_target<bool>(Signup.Target.run("ann"))?
+let verified = ctx.wait(move result)?
 let earlier = ctx.peek_output_target<str>(Payments.Target.charge().with_idempotency_key("order-7"))?
 ```
 
@@ -200,7 +210,7 @@ Use `request.with_scope("tenant-1").with_limit_key("gold")` to place a call in a
 When you catch errors to compensate, match `Terminal` and pass the rest on. If you swallow `AttemptEnded`, your compensation runs on every suspension.
 
 ```blood
-try { ctx.invoke(Payments.Request.charge(order))? } catch {
+try { ctx.call(Payments.Request.charge(order))? } catch {
     restate.Error.Terminal { message, .. } => refund(mut ctx, message)?,
     _ => ?,
 }
