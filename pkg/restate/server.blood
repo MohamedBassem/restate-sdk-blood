@@ -1,7 +1,7 @@
 /// The endpoint: cleartext HTTP/2 with prior knowledge, which is how Restate dials `http://` URLs.
 ///
-/// Each connection gets a task that owns its socket and `http.H2Conn`, and runs its attempts on worker
-/// tasks forked inside its own scope. An attempt therefore never outlives its connection.
+/// Each connection has a thread of the [[Crew]] that owns its socket and `http.H2Conn`, and queues its
+/// attempts for the others. When it closes, its attempts lose their input and end at the next wait.
 namespace restate
 
 /// How [[serve]] listens.
@@ -9,8 +9,8 @@ pub struct Options {
     pub addr: std.sys.SocketAddr,
     /// Restate's public keys (`publickeyv1_...`). When any are given, unsigned requests get a 401.
     pub identity_keys: Vec<str> = [],
-    /// Attempts one connection runs at once; Restate queues the rest. Each one can hold a thread, and
-    /// Blood's pool stops at about 256, or 16 per CPU if that is more.
+    /// Attempts one connection takes on at once; Restate queues the rest. They share the process's threads
+    /// with those of every other connection, and suspend early when there are too few.
     pub max_concurrent: u32 = 200,
 }
 
@@ -215,8 +215,8 @@ priv fn Live.finish(move l: Live) {
 }
 
 /// Serves one connection until the peer leaves, the protocol breaks, or the server shuts down.
-priv fn serve_connection(e: Endpoint, move fd: std.os.Fd)
-    needs { Runtime, Dispatch, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve_connection(e: Endpoint, crew: Crew, move fd: std.os.Fd)
+    needs { Runtime, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move fd)
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -228,8 +228,6 @@ priv fn serve_connection(e: Endpoint, move fd: std.os.Fd)
     // Releasing a channel's last sink closes it, so hold one for as long as attempts may start.
     let keep_open = outbox.sink()
     defer std.sync.Sink.release(move keep_open)
-    let starts = std.sync.Channel.unbounded<Start>()
-    defer std.sync.Channel.close_drain(move starts) { move s => s.discard() }
 
     let output = std.bytes.Bytes.new()
     let config = http.H2Config { max_streams: e.max_concurrent, max_resets: std.u64.MAX, initial_stream_window: STREAM_WINDOW, ..http.H2Config.streaming() }
@@ -237,33 +235,26 @@ priv fn serve_connection(e: Endpoint, move fd: std.os.Fd)
     let w = Wire { h2: move h2, input: std.bytes.Bytes.new(), output: move output }
     let events: Vec<std.sys.PollEvent> = []
 
-    scope {
-        let live: Vec<Live> = Vec.new_linear<Live>()
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        while !std.tasks.scope_cancelled() {
-            drain_outbox(mut w, mut live, outbox)
-            w.pump_replies()
-            for stream in w.broken { if live_index(live, stream) is .Some(i) { live[i].sink.close() } }
-            w.broken.clear()
-            if !(w.flush(fd)) { break }
-            if !(w.arm(mut poller, fd)) { break }
-            events.clear()
-            if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) { break }
-            let readable = events.any { ev => ev.token == SOCKET && (ev.readable || ev.hangup || ev.error) }
-            if !readable { continue }
-            if !(w.fill(fd)) { break }
-            if !(receive(e, mut w, mut live, starts, outbox, waker)) {
-                // A connection error queued a GOAWAY that says why.
-                let _ = w.flush(fd)
-                break
-            }
-            // One worker per live attempt, since any of them may block for long.
-            while workers.len_linear() < live.len_linear() { workers.push_linear(fork { work(starts) }) }
+    let live: Vec<Live> = Vec.new_linear<Live>()
+    while !std.tasks.scope_cancelled() {
+        drain_outbox(mut w, mut live, outbox)
+        w.pump_replies()
+        for stream in w.broken { if live_index(live, stream) is .Some(i) { live[i].sink.close() } }
+        w.broken.clear()
+        if !(w.flush(fd)) { break }
+        if !(w.arm(mut poller, fd)) { break }
+        events.clear()
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) { break }
+        let readable = events.any { ev => ev.token == SOCKET && (ev.readable || ev.hangup || ev.error) }
+        if !readable { continue }
+        if !(w.fill(fd)) { break }
+        if !(receive(e, mut w, mut live, crew, outbox, waker)) {
+            // A connection error queued a GOAWAY that says why.
+            let _ = w.flush(fd)
+            break
         }
-        for l in move live { l.finish() }
-        starts.close()
-        for t in move workers { std.tasks.Task.join_ok<()>(move t) }
     }
+    for l in move live { l.finish() }
 }
 
 /// Applies everything the attempts have produced since the last turn.
@@ -323,13 +314,13 @@ priv fn Wire.fill(mut w: Wire, fd: std.os.Fd) -> bool needs { std.sys.Net } {
 }
 
 /// Handles every complete frame in the input; false when the connection has to close.
-priv fn receive(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.sync.Channel<Start>, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker)
-    -> bool needs { Runtime } {
+priv fn receive(e: Endpoint, mut w: Wire, mut live: Vec<Live>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker)
+    -> bool needs { Runtime, std.sys.Net } {
     let at: u64 = 0
     loop {
         let got = try w.h2.receive_stream(w.input.view_of(), mut at, mut w.output)
         match move got {
-            .Ok(.Some(event)) => handle_event(e, mut w, mut live, starts, outbox, waker, move event),
+            .Ok(.Some(event)) => handle_event(e, mut w, mut live, crew, outbox, waker, move event),
             .Ok(.None) => break,
             // A stream error already queued its reset, and the other streams go on.
             .Err(err) => if err.stream == 0 { return false } else {
@@ -341,8 +332,8 @@ priv fn receive(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.sync.
     true
 }
 
-priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.sync.Channel<Start>, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker, move event: http.H2StreamEvent)
-    needs { Runtime } {
+priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker, move event: http.H2StreamEvent)
+    needs { Runtime, std.sys.Net } {
     match move event {
         .Headers { stream, headers, end_stream } => match route(e, plain_headers(headers)) {
             .Answer { status, content_type, body } => w.answer(stream, status, content_type, body),
@@ -352,10 +343,7 @@ priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.
                 if end_stream { let _ = sink.send(.End) }
                 let outlet = Outlet { stream, sink: outbox.sink(), waker: waker.share() }
                 live.push_linear(Live { stream, sink: move sink })
-                // `starts` is unbounded and only closes after the last event.
-                if starts.send(Start { job, inlet: move inlet, outlet: move outlet }) is .Err(.Closed { item } | .Full { item }) {
-                    item.discard()
-                }
+                crew.assign(Start { job, inlet: move inlet, outlet: move outlet, crew: crew.share() })
             },
         },
         .Data { stream, bytes, end_stream } => {
@@ -378,13 +366,19 @@ priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.
 
 // ── The listener ────────────────────────────────────────────────────────────────────────────
 
-/// Serves connections one after the other until `sockets` closes.
-priv fn serve_sockets(e: Endpoint, sockets: std.sync.Channel<std.os.Fd>, open: std.sync.Atomic<u64>)
-    needs { Runtime, Dispatch, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    while (try sockets.recv()) is .Ok(fd) {
-        // A connection that can't be set up is dropped, and Restate dials again.
-        serve_connection(e, move fd) ?? ()
-        open.fetch_sub(1, .Relaxed)
+/// What each thread of the crew does until `duties` closes.
+priv fn work(e: Endpoint, duties: std.sync.Channel<Duty>)
+    needs { Runtime, Dispatch, std.sys.Net, std.sys.Poll } {
+    while (try duties.recv()) is .Ok(duty) {
+        match move duty {
+            .Connection { fd, crew } => {
+                // A connection that can't be set up is dropped, and Restate dials again.
+                serve_connection(e, crew, move fd) ?? ()
+                std.sync.Shared.with_mutex(crew.roster) { mut r => r.exit_connection() }
+                crew.release()
+            },
+            .Attempt { start } => run_attempt(move start),
+        }
     }
 }
 
@@ -419,23 +413,34 @@ pub fn serve(options: Options)
     }
 
     let events: Vec<std.sys.PollEvent> = []
-    let sockets = std.sync.Channel.unbounded<std.os.Fd>()
-    defer std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
-    let open = std.sync.Atomic.new(0u64)
+    let duties = std.sync.Channel.unbounded<Duty>()
+    defer std.sync.Channel.close_drain(move duties) { move d => d.discard() }
+    let crew = Crew {
+        roster: std.sync.Shared.new_mutex(Roster.new(std.tasks.Tasks.carrier_limit())),
+        duties: duties.sink(),
+        hirer: poller.waker(std.sys.WAKE_TOKEN)?,
+    }
+    defer crew.release()
     scope {
-        let connections: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         loop {
             events.clear()
             if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) { break }
             if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { break }
             while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
-                open.fetch_add(1, .Relaxed)
-                if sockets.send(move fd) is .Err(.Closed { item } | .Full { item }) { std.sys.Net.close_quiet(move item) }
-                if connections.len_linear() < open.load(.Relaxed) { connections.push_linear(fork { serve_sockets(e, sockets, open) }) }
+                let room = std.sync.Shared.with_mutex(crew.roster) { mut r => r.enter_connection() }
+                if !room {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                if duties.send(Duty.Connection { fd: move fd, crew: crew.share() }) is .Err(.Closed { item } | .Full { item }) { item.discard() }
+            }
+            while (std.sync.Shared.with_mutex(crew.roster) { mut r => r.hire() }) {
+                threads.push_linear(fork { work(e, duties) })
             }
         }
-        sockets.close()
+        duties.close()
         std.tasks.scope_token().cancel()
-        for c in move connections { std.tasks.Task.join_ok<()>(move c) }
+        for t in move threads { std.tasks.Task.join_ok<()>(move t) }
     }
 }

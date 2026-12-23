@@ -1,7 +1,12 @@
 namespace restate
 
 /// What the connection feeds an attempt. A closed channel means the peer went away.
-enum Inbound { Data { bytes: Vec<u8> }, End }
+enum Inbound {
+    Data { bytes: Vec<u8> },
+    End,
+    /// Someone else needs the attempt's thread, see [[Roster]].
+    Suspend,
+}
 
 /// What an attempt hands back to its connection, tagged with its HTTP/2 stream.
 struct Outbound { stream: u32, body: OutboundBody }

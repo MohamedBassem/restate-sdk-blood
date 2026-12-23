@@ -1,0 +1,154 @@
+/// The threads every connection and attempt share. Blood's pool has a few hundred at most, so an
+/// attempt that waits gives its thread up as soon as another connection or attempt needs one.
+namespace restate
+
+/// What a thread of the crew does next. A connection keeps its thread until it closes.
+linear enum Duty {
+    Connection { fd: std.os.Fd, crew: Crew },
+    Attempt { start: Start },
+}
+
+/// An attempt that waits for Restate, and so could suspend instead.
+linear struct Parked { ticket: u64, sink: std.sync.Sink<Inbound> }
+
+/// Who holds the threads, and who wants one.
+linear struct Roster {
+    /// How many threads there may be.
+    limit: u64,
+    /// Threads started so far. They stay until the server stops.
+    hired: u64 = 0,
+    /// Duties that run or are queued.
+    active: u64 = 0,
+    /// How many of `active` are connections.
+    connections: u64 = 0,
+    /// Attempts that were told to suspend and haven't ended yet.
+    leaving: u64 = 0,
+    tickets: u64 = 0,
+    parked: Vec<Parked>,
+}
+
+/// Leaves an eighth of the pool to tasks that handlers fork themselves.
+fn Roster.new(pool: u64) -> Roster {
+    let limit = std.num.max<u64>(pool - pool / 8, 2)
+    Roster { limit, parked: Vec.new_linear<Parked>() }
+}
+
+/// Whether a queued duty has no thread to look forward to.
+fn Roster.is_short(r: Roster) -> bool { r.active > r.limit + r.leaving }
+
+/// Counts a new attempt in, at the expense of the one that has waited longest if there is no thread left.
+fn Roster.enter(mut r: Roster) {
+    r.active += 1
+    if !r.is_short() || r.parked.len_linear() == 0 { return }
+    let oldest: u64 = 0
+    for i in 1..r.parked.len_linear() { if r.parked[i].ticket < r.parked[oldest].ticket { oldest = i } }
+    if (try r.parked.swap_remove(oldest)) is .Ok(p) {
+        let Parked { sink, .. } = move p
+        let _ = sink.send(.Suspend)
+        std.sync.Sink.release(move sink)
+        r.leaving += 1
+    }
+}
+
+/// [[Roster.enter]] for a connection. Refuses once they hold half of the threads, or none would be left for attempts.
+fn Roster.enter_connection(mut r: Roster) -> bool {
+    if r.connections >= r.limit / 2 { return false }
+    r.connections += 1
+    r.enter()
+    true
+}
+
+/// Counts an ended attempt out. `left` says that it had been told to suspend.
+fn Roster.exit(mut r: Roster, left: bool) {
+    r.active -= 1
+    if left { r.leaving -= 1 }
+}
+
+fn Roster.exit_connection(mut r: Roster) {
+    r.connections -= 1
+    r.active -= 1
+}
+
+/// Lets an attempt wait on its thread. `.None` tells it to suspend at once, because its thread is needed.
+fn Roster.park(mut r: Roster, move sink: std.sync.Sink<Inbound>) -> Option<u64> {
+    if r.is_short() {
+        std.sync.Sink.release(move sink)
+        r.leaving += 1
+        return .None
+    }
+    r.tickets += 1
+    r.parked.push_linear(Parked { ticket: r.tickets, sink: move sink })
+    .Some(r.tickets)
+}
+
+/// Ends a wait. False when the attempt was told to suspend in the meantime.
+fn Roster.unpark(mut r: Roster, ticket: u64) -> bool {
+    for i in 0..r.parked.len_linear() {
+        if r.parked[i].ticket != ticket { continue }
+        if (try r.parked.swap_remove(i)) is .Ok(p) {
+            let Parked { sink, .. } = move p
+            std.sync.Sink.release(move sink)
+        }
+        return true
+    }
+    false
+}
+
+/// Whether the crew needs one more thread, which the caller then starts.
+fn Roster.hire(mut r: Roster) -> bool {
+    if r.hired >= std.num.min<u64>(r.active, r.limit) { return false }
+    r.hired += 1
+    true
+}
+
+fn Roster.close(move r: Roster) {
+    let Roster { parked, .. } = move r
+    for p in move parked {
+        let Parked { sink, .. } = move p
+        std.sync.Sink.release(move sink)
+    }
+}
+
+/// A handle on the crew, for whoever queues duties or performs them.
+linear struct Crew {
+    roster: std.sync.Shared<std.sync.Mutex<Roster>>,
+    duties: std.sync.Sink<Duty>,
+    /// Wakes [[serve]], which starts the threads.
+    hirer: std.sys.Waker,
+}
+
+fn Crew.share(c: Crew) -> Crew {
+    Crew { roster: c.roster.share(), duties: c.duties.share(), hirer: c.hirer.share() }
+}
+
+fn Crew.release(move c: Crew) {
+    let Crew { roster, duties, hirer } = move c
+    std.sync.Shared.release_mutex_with(move roster) { move r => r.close() }
+    std.sync.Sink.release(move duties)
+    std.sys.Waker.release(move hirer)
+}
+
+/// Queues an attempt.
+fn Crew.assign(c: Crew, move start: Start) needs { std.sys.Net } {
+    let hiring = std.sync.Shared.with_mutex(c.roster) { mut r =>
+        r.enter()
+        r.hired < std.num.min<u64>(r.active, r.limit)
+    }
+    if c.duties.send(Duty.Attempt { start: move start }) is .Err(.Closed { item } | .Full { item }) {
+        // The server is stopping.
+        std.sync.Shared.with_mutex(c.roster) { mut r => r.exit(false) }
+        item.discard()
+        return
+    }
+    if hiring { c.hirer.wake() }
+}
+
+fn Duty.discard(move d: Duty) needs { std.sys.Net } {
+    match move d {
+        .Connection { fd, crew } => {
+            std.sys.Net.close_quiet(move fd)
+            crew.release()
+        },
+        .Attempt { start } => start.discard(),
+    }
+}

@@ -339,6 +339,18 @@ def case_concurrency():
         eq(sorted(a.result(50) for a in adds), list(range(1, 201)))
 
 
+def case_crowd():
+    """More handlers wait at once than there are threads, and Restate suspends none of them."""
+    with ThreadPoolExecutor(600) as pool:
+        dozes = [pool.submit(ok, "Suite/doze", 3000, timeout=60) for _ in range(600)]
+        time.sleep(1.5)
+        start = time.time()
+        eq(ok("Suite/renamedHandler"), "ok")
+        assert time.time() - start < 5, "a new call had to wait for the sleepers"
+        assert all(d.result(60) == "rested" for d in dozes)
+    assert time.time() - start < 20, "the sleepers held each other up"
+
+
 def case_identity():
     """With an identity key, the endpoint serves this server's signed requests and nobody else's."""
     log = (TMP / "server.log").read_text()
@@ -443,9 +455,10 @@ def main():
             status, got = http(ADMIN, "deployments", {"uri": f"http://127.0.0.1:{SDK}"})
             assert status == 201, got
             with ThreadPoolExecutor(8) as pool:
-                list(pool.map(lambda c: run(*c), [c for c in cases.items() if c[0] != "concurrency"]))
-            if "concurrency" in cases:
-                run("concurrency", cases["concurrency"])
+                list(pool.map(lambda c: run(*c), [c for c in cases.items() if c[0] not in ("concurrency", "crowd")]))
+            for alone in ("concurrency", "crowd"):
+                if alone in cases:
+                    run(alone, cases[alone])
             if not ONLY:
                 run("restart after SIGTERM", lambda: restart_case(signal.SIGTERM))
                 run("restart after SIGKILL", lambda: restart_case(signal.SIGKILL))
