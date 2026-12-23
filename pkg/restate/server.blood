@@ -51,10 +51,14 @@ priv struct Wire {
     output: std.bytes.Bytes,
     written: u64 = 0,
     replies: Vec<Reply> = [],
+    /// Streams we reset, whose attempts are still to be told.
+    broken: Vec<u32> = [],
     wants_write: bool = false,
 }
 
 priv const READ_CHUNK: u64 = 65_536
+/// `H2Conn` refuses more than its own window of about 4 MiB at once, even when the peer has room for it.
+priv const SEND_CHUNK: u64 = 1_048_576
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
 priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 1 }
 
@@ -81,8 +85,15 @@ priv fn Wire.head(mut w: Wire, stream: u32, status: u16, headers: [Header]) {
     if (try w.h2.send_headers(stream, move fields, false, mut w.output)) is .Ok(_) {
         w.replies.push(Reply { stream, backlog: std.bytes.Bytes.new() })
     } else {
-        w.h2.reset(stream, .Internal, mut w.output)
+        w.break_off(stream)
     }
+}
+
+/// Resets a stream that we can't answer, so that Restate retries.
+priv fn Wire.break_off(mut w: Wire, stream: u32) {
+    w.replies.retain { r => r.stream != stream }
+    w.h2.reset(stream, .Internal, mut w.output)
+    w.broken.push(stream)
 }
 
 /// Answers a whole request at once.
@@ -102,14 +113,18 @@ priv fn Wire.pump_replies(mut w: Wire) {
         let stream = w.replies[i].stream
         let left = w.replies[i].backlog.len() - w.replies[i].sent
         let credit = std.num.max<i64>(w.h2.send_credit(stream), 0).to_u64()
-        let n = std.num.min<u64>(left, credit)
+        let n = std.num.min<u64>(std.num.min<u64>(left, credit), SEND_CHUNK)
         let last = w.replies[i].ended && n == left
         let from = w.replies[i].sent
         let alive = if n > 0 || last {
             let chunk = w.replies[i].backlog.view_range(from, from + n).to_vec()
             (try w.h2.send_data(stream, chunk, last, mut w.output)) is .Ok(_)
         } else { true }
-        if last || !alive {
+        if !alive {
+            w.break_off(stream)
+            continue
+        }
+        if last {
             let _ = w.replies.swap_remove(i) ?? Reply { stream: 0, backlog: std.bytes.Bytes.new() }
             continue
         }
@@ -118,7 +133,8 @@ priv fn Wire.pump_replies(mut w: Wire) {
             w.replies[i].backlog.clear()
             w.replies[i].sent = 0
         }
-        i += 1
+        // There may be room for another chunk.
+        if n < SEND_CHUNK { i += 1 }
     }
 }
 
@@ -223,6 +239,8 @@ priv fn serve_connection(e: Endpoint, move fd: std.os.Fd)
         while !std.tasks.scope_cancelled() {
             drain_outbox(mut w, mut live, outbox)
             w.pump_replies()
+            for stream in w.broken { if live_index(live, stream) is .Some(i) { live[i].sink.close() } }
+            w.broken.clear()
             if !(w.flush(fd)) { break }
             if !(w.arm(mut poller, fd)) { break }
             events.clear()
@@ -253,10 +271,7 @@ priv fn drain_outbox(mut w: Wire, mut live: Vec<Live>, outbox: std.sync.Channel<
             .Head { status, headers } => w.head(stream, status, headers),
             .Data { bytes } => if w.reply_index(stream) is .Some(i) { w.replies[i].backlog.push_bytes(bytes) },
             .End => if w.reply_index(stream) is .Some(i) { w.replies[i].ended = true },
-            .Abort => {
-                w.replies.retain { r => r.stream != stream }
-                w.h2.reset(stream, .Internal, mut w.output)
-            },
+            .Abort => w.break_off(stream),
         }
         if over && live_index(live, stream) is .Some(i) {
             if (try live.swap_remove(i)) is .Ok(l) { l.finish() }
