@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Checks that handlers can't do what Restate forbids: that code must fail to compile, for the right
+reason, and its allowed counterpart must compile. Needs `blood` on PATH.
+"""
+import pathlib, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PACKAGE = """Package {
+    name: "app"
+    entry: "app.main"
+    deps: [Dep { name: "restate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }]
+}
+"""
+
+KEY = ["let _ = ctx.key()"]
+READS = ['let _ = ctx.get<i64>("k")?', "let _ = ctx.state_keys()?"]
+WRITES = ['ctx.set<i64>("k", 1)?', 'ctx.clear("k")?', "ctx.clear_all()?"]
+PROMISES = ['let _ = ctx.promise<i64>("p")?', 'let _ = ctx.peek_promise<i64>("p")?', 'ctx.resolve_promise<i64>("p", 1)?', 'ctx.reject_promise("p", "no")?']
+OFFERS = {
+    "ObjectContext": KEY + READS + WRITES,
+    "SharedObjectContext": KEY + READS,
+    "WorkflowContext": KEY + READS + WRITES + PROMISES,
+    "SharedWorkflowContext": KEY + READS + PROMISES,
+}
+
+
+def calls():
+    """(context, statement, whether it must compile)"""
+    for statement in ["let _ = ctx.invocation_id()"]:
+        yield "Context", statement, True
+    for statement in KEY + READS + WRITES + PROMISES:
+        yield "Context", statement, False
+        for context, offers in OFFERS.items():
+            yield context, statement, statement in offers
+            if statement not in KEY:
+                yield context, statement.replace("ctx.", "ctx.base."), False
+
+
+def service(derive, *handlers):
+    ops = "".join(f"    fn {name}(mut ctx: restate.{context}) fails {{ restate.Error }};\n" for name, context in handlers)
+    return f"@derive(restate.{derive})\npub shareable service T {{\n{ops}}}\n"
+
+
+SERVICES = [  # (source, what the refusal must say, or None if it must compile)
+    (service("Service", ("a", "Context")), None),
+    (service("Object", ("a", "ObjectContext"), ("b", "SharedObjectContext")), None),
+    (service("Workflow", ("run", "WorkflowContext"), ("b", "SharedWorkflowContext")), None),
+    (service("Service", ("a", "ObjectContext")), "must be `mut ctx: restate.Context`"),
+    (service("Object", ("a", "Context")), "must be `mut ctx: restate.ObjectContext`"),
+    (service("Object", ("a", "WorkflowContext")), "must be `mut ctx: restate.ObjectContext`"),
+    (service("Workflow", ("run", "SharedWorkflowContext")), "must be `mut ctx: restate.WorkflowContext`"),
+    (service("Workflow", ("run", "WorkflowContext"), ("b", "WorkflowContext")), "must take `mut ctx: restate.SharedWorkflowContext`"),
+]
+
+
+def check(source):
+    """Compiles `source` in a workspace of its own, since derive errors show up workspace-wide."""
+    with tempfile.TemporaryDirectory(prefix="restate-blood-refused-") as tmp:
+        tmp = pathlib.Path(tmp).resolve()
+        shutil.copytree(ROOT / "pkg", tmp / "pkg", ignore=shutil.ignore_patterns("lib"))
+        shutil.copy(ROOT / "package.lock", tmp)
+        workspace = (ROOT / "workspace.blood").read_text()
+        (tmp / "workspace.blood").write_text(re.sub(r"members: \[.*\]", 'members: ["pkg/*", "app"]', workspace))
+        (tmp / "app").mkdir()
+        (tmp / "app" / "package.blood").write_text(PACKAGE)
+        (tmp / "app" / "main.blood").write_text(f"namespace app\n\n{source}\nfn main() {{}}\n")
+        got = subprocess.run(["blood", "check", "app"], cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        return got.returncode, got.stdout + got.stderr
+
+
+def main():
+    cases = list(calls())
+    functions = "\n".join(
+        f"fn f{i}(mut ctx: restate.{context}) needs {{ restate.Runtime }} fails {{ restate.Error }} {{ {statement} }}"
+        for i, (context, statement, _) in enumerate(cases)
+    )
+    with ThreadPoolExecutor(3) as pool:
+        (_, out), *services = pool.map(check, [functions] + [source for source, _ in SERVICES])
+
+    failed = 0
+    refused = {int(i): why for why, i in re.findall(r"rejected (\w+): .*\(app\.f(\d+)\)", out)}
+    for i, (context, statement, allowed) in enumerate(cases):
+        # `key` finds an unrelated std function on the plain context, hence the arity error.
+        good = i not in refused if allowed else refused.get(i) in ("dot_call", "argument_arity_mismatch")
+        if not good:
+            failed += 1
+            print(f"FAIL  {context}: `{statement}` should {'compile' if allowed else 'be refused'}, got {refused.get(i)}")
+    if failed:
+        print(out[:3000])
+    for (source, want), (code, out) in zip(SERVICES, services):
+        if not (code == 0 if want is None else code != 0 and want in out):
+            failed += 1
+            print(f"FAIL  should {'compile' if want is None else f'be refused with {want!r}'}:\n{source}{out[:800]}")
+    total = len(cases) + len(SERVICES)
+    print(f"{total - failed} of {total} as expected, {len(refused) + sum(w is not None for _, w in SERVICES)} of them refused")
+    sys.exit(bool(failed))
+
+
+main()

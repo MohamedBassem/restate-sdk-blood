@@ -156,11 +156,18 @@ priv fn route(e: Endpoint, move headers: Vec<Header>) -> Route needs { Runtime }
     if n < 3 || parts[n - 3] != "invoke" { return refuse(404u16, "not found") }
     let service = parts[n - 2].clone()
     let handler = parts[n - 1].clone()
-    let known = for s in e.services {
-        if s.name == service && s.handlers.any({ h => h.name == handler }) { break true }
-    } else { false }
-    if !known { return refuse(404u16, "no handler `${service}/${handler}`") }
-    .Invoke { job: Job { service, handler, headers } }
+    let .Some(kind) = kind_of(e.services, service, handler) else {
+        return refuse(404u16, "no handler `${service}/${handler}`")
+    }
+    .Invoke { job: Job { service, handler, kind, headers } }
+}
+
+priv fn kind_of(services: [ServiceDef], service: str, handler: str) -> Option<HandlerKind> {
+    for s in services {
+        if s.name != service { continue }
+        for h in s.handlers { if h.name == handler { return .Some(h.kind) } }
+    }
+    .None
 }
 
 priv fn plain_headers(fields: [http.H2Field]) -> Vec<Header> {

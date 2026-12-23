@@ -11,18 +11,17 @@ namespace greeter
 
 @derive(restate.Object)
 pub shareable service Counter {
-    fn add(mut ctx: restate.Context, delta: i64) -> i64 fails { restate.Error };
-    @restate.shared
-    fn get(mut ctx: restate.Context) -> i64 fails { restate.Error };
+    fn add(mut ctx: restate.ObjectContext, delta: i64) -> i64 fails { restate.Error };
+    fn get(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error };
 }
 
 layer Counter.Live: Counter needs { restate.Runtime } {
-    fn add(mut ctx: restate.Context, delta: i64) -> i64 fails { restate.Error } {
+    fn add(mut ctx: restate.ObjectContext, delta: i64) -> i64 fails { restate.Error } {
         let count = (ctx.get<i64>("count")? ?? 0) + delta
         ctx.set("count", count)?
         count
     }
-    fn get(mut ctx: restate.Context) -> i64 fails { restate.Error } { ctx.get<i64>("count")? ?? 0 }
+    fn get(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error } { ctx.get<i64>("count")? ?? 0 }
 }
 
 fn main() fails { std.sys.IoError } {
@@ -57,13 +56,29 @@ For your own service, copy `examples/greeter` and rename it. It has to be a memb
 
 Put a derive on a Blood `service`, then implement it in a layer.
 
-| Derive | Restate type | Handlers |
-| --- | --- | --- |
-| `@derive(restate.Service)` | Service | run in parallel |
-| `@derive(restate.Object)` | Virtual object | one at a time per key, or in parallel with read-only state if marked `@restate.shared` |
-| `@derive(restate.Workflow)` | Workflow | `run` executes once per key, the others are shared |
+A handler's context type says how it runs and what it may do. Anything else doesn't compile, such as writing state from a shared handler.
 
-A handler takes `mut ctx: restate.Context` and at most one input. Inputs and outputs travel as JSON, so your structs need `@derive(std.Json)`. `@restate.name(is: "...")` sets the public name of a service or handler. The derive refuses names that Restate wouldn't accept.
+| Derive | Handler | Context | Adds to the durable calls |
+| --- | --- | --- | --- |
+| `@derive(restate.Service)` | any, in parallel | `Context` | |
+| `@derive(restate.Object)` | one at a time per key | `ObjectContext` | key, state |
+| | alongside others | `SharedObjectContext` | key, read-only state |
+| `@derive(restate.Workflow)` | `run`, once per key | `WorkflowContext` | key, state, promises |
+| | the others | `SharedWorkflowContext` | key, read-only state, promises |
+
+The last four wrap a plain `Context` as `ctx.base`. State and promises are on `ctx` itself, and everything else goes through `base`:
+
+```blood
+fn remind(mut ctx: restate.ObjectContext) fails { restate.Error } {
+    ctx.set("reminded", true)?
+    ctx.base.sleep(std.time.seconds(60))?
+    let _ = Counter.Client.add(mut ctx.base, ctx.key(), 1)?
+}
+```
+
+A helper function that takes `mut ctx: restate.Context` therefore works from every handler.
+
+A handler takes its context and at most one input. Inputs and outputs travel as JSON, so your structs need `@derive(std.Json)`. `@restate.name(is: "...")` sets the public name of a service or handler. The derive refuses names that Restate wouldn't accept.
 
 For a service `T`, the derive writes:
 
@@ -75,20 +90,26 @@ For a service `T`, the derive writes:
 | `T.Send.op(mut ctx, input)` | sends a one-way message |
 | `T.Target.op()` | names a handler, for `ctx.send_after` and idempotency keys |
 
-Objects and workflows take the key before the input, as in `Counter.Client.add(mut ctx, "ann", 1)?`.
+Here `ctx` is a plain `Context`. Objects and workflows take the key before the input, as in `Counter.Client.add(mut ctx, "ann", 1)?`.
 
 ## Durable calls
 
 | For | Use |
 | --- | --- |
-| State | `get`, `set`, `clear`, `clear_all`, `state_keys` |
 | Side effects | `run`, `run_result`, `run_result_with` |
 | Time | `sleep`, `timer` |
 | Other handlers | `call`, `start_call`, `send`, `send_after`, `cancel`, `attach`, `id_of` |
 | Outside events | `awakeable`, `resolve_awakeable`, `reject_awakeable` |
-| Workflow promises | `promise`, `peek_promise`, `resolve_promise`, `reject_promise` |
 | Several at once | `wait`, `wait_unit`, `wait_timer`, `wait_any`, `wait_all` |
 | Repeatable randomness | `random_u64`, `random_uuid` |
+
+These are on `Context`. The keyed contexts add:
+
+| For | Use |
+| --- | --- |
+| The key | `key` |
+| State | `get`, `state_keys`, and where it is writable `set`, `clear`, `clear_all` |
+| Workflow promises | `promise`, `peek_promise`, `resolve_promise`, `reject_promise` |
 
 `run` is for closures that can't fail. `run_result` takes one that returns a `Result`:
 
@@ -118,7 +139,6 @@ try { Payments.Client.charge(mut ctx, order)? } catch {
 - **A trap kills the process.** Blood can't catch an out-of-bounds index or an integer overflow, so one bad handler takes down every invocation in the process. Restate retries them once something restarts it. Run it under a supervisor.
 - **An active attempt can hold a thread.** One connection runs up to `Options.max_concurrent` attempts at once, 200 by default. Blood's thread pool stops growing at about 256. Suspended invocations cost nothing.
 - **No closures in a layer op that returns `str`.** Blood 0.0.19 refuses them with "a closure is second-class". Move the body to a plain function that `needs { restate.Runtime }` and call that. [`e2e/main.blood`](e2e/main.blood) does this in `gives_up`.
-- **Shared handlers can call `ctx.set`.** All handlers get the same `Context` type, so the compiler doesn't stop you from writing state where Restate only allows reads.
 - **Cleartext HTTP/2 only.** Put a proxy in front for TLS. There is no HTTP/1.1 and no Lambda support.
 - **JSON only.** Discovery doesn't include JSON schemas, so the Restate UI can't show the shape of your inputs. Per-handler timeouts and retention can't be set from code either.
 
@@ -129,6 +149,7 @@ To accept requests only from your own Restate server, pass its public key with `
 ```sh
 cargo test --manifest-path core/Cargo.toml    # the C interface
 blood test pkg/restate                        # manifest, names, derive
+./scripts/refused.py                          # code that must not compile
 blood build e2e -o target/e2e && ./scripts/e2e.py
 ```
 
@@ -138,6 +159,6 @@ blood build e2e -o target/e2e && ./scripts/e2e.py
 
 `core/` compiles to a static library. It keeps each invocation's state machine behind a `u64` handle and does no I/O.
 
-In `pkg/restate`, `server.blood` gives each connection a task that owns the socket. Each running attempt gets a worker task, which talks to the connection through channels. `context.blood` holds the durable calls. A call that has to wait blocks its worker until Restate answers or suspends the attempt, so handlers read as straight-line code.
+In `pkg/restate`, `server.blood` gives each connection a task that owns the socket. Each running attempt gets a worker task, which talks to the connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its worker until Restate answers or suspends the attempt, so handlers read as straight-line code.
 
 `T.Bind` is an ordinary Blood layer that implements `restate.Dispatch` and also needs one. It answers for `T` and passes everything else to the layer below, which is how several services share an endpoint.

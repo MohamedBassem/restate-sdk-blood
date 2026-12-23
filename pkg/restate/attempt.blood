@@ -4,6 +4,7 @@ namespace restate
 struct Job {
     service: str,
     handler: str,
+    kind: HandlerKind,
     headers: Vec<Header>,
 }
 
@@ -19,6 +20,8 @@ fn Start.discard(move s: Start) {
     std.sync.Channel.release(move inlet)
     outlet.release()
 }
+
+priv struct HandlerInput { key: str, body: Vec<u8> }
 
 /// Runs attempts one after the other until `starts` closes.
 fn work(starts: std.sync.Channel<Start>) needs { Runtime, Dispatch } {
@@ -40,9 +43,12 @@ priv fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
         }
     }
     let ctx = Context { vm: move vm, inlet: move inlet, outlet: move outlet }
-    let clean = try { ctx.execute(job)?; true } catch {
-        // The state machine has already queued whatever the runtime should hear about it.
-        Error.Terminal { .. } | Error.Retryable { .. } | Error.AttemptEnded => false,
+    // When a step fails, the state machine has already queued whatever the runtime should hear about it.
+    let clean = false
+    if (try ctx.begin()) is .Ok(input) {
+        let (back, got) = invoke(move ctx, job, move input)
+        ctx = move back
+        clean = (try ctx.finish(got)) is .Ok(_)
     }
     // Suspensions and VM errors queue a message too, so there is output to send either way.
     let last = ctx.vm.take_output()
@@ -62,19 +68,58 @@ fn Context.close(move ctx: Context) needs { Runtime } {
     outlet.release()
 }
 
-fn Context.execute(mut ctx: Context, job: Job) needs { Runtime, Dispatch } fails { Error } {
+/// Answers the request and reads the handler's input.
+priv fn Context.begin(mut ctx: Context) -> HandlerInput needs { Runtime } fails { Error } {
     let (status, headers) = ctx.vm.response_head()?
     ctx.outlet.send(.Head { status, headers })
     while !ctx.vm.is_ready()? { ctx.pump()? }
 
     let Input { id, key, seed, headers: sent, idempotency_key, body } = ctx.vm.input()?
     ctx.id = id
-    ctx.key = key
     ctx.headers = sent
     ctx.idempotency_key = idempotency_key
     ctx.rng = std.rand.seeded(seed)
+    HandlerInput { key, body }
+}
 
-    let got = try Dispatch.invoke(job.service, job.handler, mut ctx, body)
+/// Runs the handler with the context its kind calls for, and hands the plain one back.
+priv fn invoke(move ctx: Context, job: Job, move input: HandlerInput) -> (Context, Result<Vec<u8>, Error>) needs { Dispatch } {
+    let Job { service, handler, kind, .. } = job
+    let HandlerInput { key, body } = move input
+    match kind {
+        .Unkeyed => {
+            let got = try Dispatch.invoke(service, handler, mut ctx, body)
+            (move ctx, got)
+        },
+        .Exclusive => {
+            let own = ObjectContext { base: move ctx, key }
+            let got = try Dispatch.invoke_object(service, handler, mut own, body)
+            let ObjectContext { base, .. } = move own
+            (move base, got)
+        },
+        .SharedObject => {
+            let own = SharedObjectContext { base: move ctx, key }
+            let got = try Dispatch.invoke_shared_object(service, handler, mut own, body)
+            let SharedObjectContext { base, .. } = move own
+            (move base, got)
+        },
+        .Run => {
+            let own = WorkflowContext { base: move ctx, key }
+            let got = try Dispatch.invoke_workflow(service, handler, mut own, body)
+            let WorkflowContext { base, .. } = move own
+            (move base, got)
+        },
+        .SharedWorkflow => {
+            let own = SharedWorkflowContext { base: move ctx, key }
+            let got = try Dispatch.invoke_shared_workflow(service, handler, mut own, body)
+            let SharedWorkflowContext { base, .. } = move own
+            (move base, got)
+        },
+    }
+}
+
+/// Reports the handler's outcome.
+priv fn Context.finish(mut ctx: Context, got: Result<Vec<u8>, Error>) needs { Runtime } fails { Error } {
     match got {
         .Ok(bytes) => {
             ok(Runtime.write_output(ctx.vm.raw, 0, bytes))?

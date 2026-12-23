@@ -131,7 +131,7 @@ def case_state():
     eq(ok(f"Store/{k}/add", 3), 5)
     eq(sorted(ok(f"Store/{k}/keys")), ["n", "v"])
     eq(ok(f"Store/{k}/count"), 5)
-    call(f"Store/{k}/wipe")
+    eq(call(f"Store/{k}/wipe")[0], 200)
     eq((ok(f"Store/{k}/get"), ok(f"Store/{k}/keys")), (None, []))
     eq(ok("Store/a%20b/key_is"), "a b")
 
@@ -184,6 +184,7 @@ def case_workflow():
     call(f"Approval/{k}/approve", "ann")
     eq(http(INGRESS, f"restate/workflow/Approval/{k}/attach", method="GET"), (200, "approved by ann"))
     eq(ok(f"Approval/{k}/peek"), "ann")
+    eq(ok(f"Approval/{k}/notes"), [k, k, "asked"])
     call(f"Approval/{r}/refuse", "too pricey")
     status, got = http(INGRESS, f"restate/workflow/Approval/{r}/attach", method="GET")
     eq((status, got["message"]), (500, "too pricey"))

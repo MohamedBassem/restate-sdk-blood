@@ -18,20 +18,19 @@ layer Greeter.Live: Greeter needs { restate.Runtime } {
 /// One counter per key.
 @derive(restate.Object)
 pub shareable service Counter {
-    fn add(mut ctx: restate.Context, delta: i64) -> i64 fails { restate.Error };
-    @restate.shared
-    fn get(mut ctx: restate.Context) -> i64 fails { restate.Error };
-    fn reset(mut ctx: restate.Context) fails { restate.Error };
+    fn add(mut ctx: restate.ObjectContext, delta: i64) -> i64 fails { restate.Error };
+    fn get(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error };
+    fn reset(mut ctx: restate.ObjectContext) fails { restate.Error };
 }
 
 layer Counter.Live: Counter needs { restate.Runtime } {
-    fn add(mut ctx: restate.Context, delta: i64) -> i64 fails { restate.Error } {
+    fn add(mut ctx: restate.ObjectContext, delta: i64) -> i64 fails { restate.Error } {
         let count = (ctx.get<i64>("count")? ?? 0) + delta
         ctx.set("count", count)?
         count
     }
-    fn get(mut ctx: restate.Context) -> i64 fails { restate.Error } { ctx.get<i64>("count")? ?? 0 }
-    fn reset(mut ctx: restate.Context) fails { restate.Error } { ctx.clear("count")? }
+    fn get(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error } { ctx.get<i64>("count")? ?? 0 }
+    fn reset(mut ctx: restate.ObjectContext) fails { restate.Error } { ctx.clear("count")? }
 }
 
 fn main() fails { std.sys.IoError } {

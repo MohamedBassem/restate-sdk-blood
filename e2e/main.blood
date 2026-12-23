@@ -39,24 +39,23 @@ pub shareable service Suite {
 
 @derive(restate.Object)
 pub shareable service Store {
-    fn add(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error };
-    fn put(mut ctx: restate.Context, v: str) fails { restate.Error };
-    @restate.shared
-    fn get(mut ctx: restate.Context) -> Option<str> fails { restate.Error };
-    @restate.shared
-    fn count(mut ctx: restate.Context) -> i64 fails { restate.Error };
-    fn keys(mut ctx: restate.Context) -> Vec<str> fails { restate.Error };
-    fn wipe(mut ctx: restate.Context) fails { restate.Error };
-    @restate.shared
-    fn key_is(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn add(mut ctx: restate.ObjectContext, n: i64) -> i64 fails { restate.Error };
+    fn put(mut ctx: restate.ObjectContext, v: str) fails { restate.Error };
+    fn get(mut ctx: restate.SharedObjectContext) -> Option<str> fails { restate.Error };
+    fn count(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error };
+    fn keys(mut ctx: restate.SharedObjectContext) -> Vec<str> fails { restate.Error };
+    fn wipe(mut ctx: restate.ObjectContext) fails { restate.Error };
+    fn key_is(mut ctx: restate.SharedObjectContext) -> str fails { restate.Error };
 }
 
 @derive(restate.Workflow)
 pub shareable service Approval {
-    fn run(mut ctx: restate.Context) -> str fails { restate.Error };
-    fn approve(mut ctx: restate.Context, by: str) fails { restate.Error };
-    fn refuse(mut ctx: restate.Context, why: str) fails { restate.Error };
-    fn peek(mut ctx: restate.Context) -> Option<str> fails { restate.Error };
+    fn run(mut ctx: restate.WorkflowContext) -> str fails { restate.Error };
+    fn approve(mut ctx: restate.SharedWorkflowContext, by: str) fails { restate.Error };
+    fn refuse(mut ctx: restate.SharedWorkflowContext, why: str) fails { restate.Error };
+    fn peek(mut ctx: restate.SharedWorkflowContext) -> Option<str> fails { restate.Error };
+    /// The key, the state `run` left behind and the names of all of it.
+    fn notes(mut ctx: restate.SharedWorkflowContext) -> Vec<str> fails { restate.Error };
 }
 
 /// Counts what really ran, outside of Restate.
@@ -212,27 +211,35 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally } {
 }
 
 layer Store.Live: Store needs { restate.Runtime } {
-    fn add(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error } {
+    fn add(mut ctx: restate.ObjectContext, n: i64) -> i64 fails { restate.Error } {
         let next = (ctx.get<i64>("n")? ?? 0) + n
         ctx.set("n", next)?
         next
     }
-    fn put(mut ctx: restate.Context, v: str) fails { restate.Error } { ctx.set("v", v)? }
-    fn get(mut ctx: restate.Context) -> Option<str> fails { restate.Error } { ctx.get<str>("v")? }
-    fn count(mut ctx: restate.Context) -> i64 fails { restate.Error } { ctx.get<i64>("n")? ?? 0 }
-    fn keys(mut ctx: restate.Context) -> Vec<str> fails { restate.Error } { ctx.state_keys()? }
-    fn wipe(mut ctx: restate.Context) fails { restate.Error } { ctx.clear_all()? }
-    fn key_is(mut ctx: restate.Context) -> str fails { restate.Error } { ctx.key() }
+    fn put(mut ctx: restate.ObjectContext, v: str) fails { restate.Error } { ctx.set("v", v)? }
+    fn get(mut ctx: restate.SharedObjectContext) -> Option<str> fails { restate.Error } { ctx.get<str>("v")? }
+    fn count(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error } { ctx.get<i64>("n")? ?? 0 }
+    fn keys(mut ctx: restate.SharedObjectContext) -> Vec<str> fails { restate.Error } { ctx.state_keys()? }
+    fn wipe(mut ctx: restate.ObjectContext) fails { restate.Error } { ctx.clear_all()? }
+    fn key_is(mut ctx: restate.SharedObjectContext) -> str fails { restate.Error } { ctx.key() }
 }
 
 layer Approval.Live: Approval needs { restate.Runtime } {
-    fn run(mut ctx: restate.Context) -> str fails { restate.Error } {
+    fn run(mut ctx: restate.WorkflowContext) -> str fails { restate.Error } {
+        ctx.set("draft", "gone by the end")?
+        ctx.set("asked", ctx.key())?
+        ctx.clear("draft")?
         let by = ctx.promise<str>("by")?
-        "approved by ${ctx.wait(move by)?}"
+        "approved by ${ctx.base.wait(move by)?}"
     }
-    fn approve(mut ctx: restate.Context, by: str) fails { restate.Error } { ctx.resolve_promise("by", by)? }
-    fn refuse(mut ctx: restate.Context, why: str) fails { restate.Error } { ctx.reject_promise("by", why)? }
-    fn peek(mut ctx: restate.Context) -> Option<str> fails { restate.Error } { ctx.peek_promise<str>("by")? }
+    fn approve(mut ctx: restate.SharedWorkflowContext, by: str) fails { restate.Error } { ctx.resolve_promise("by", by)? }
+    fn refuse(mut ctx: restate.SharedWorkflowContext, why: str) fails { restate.Error } { ctx.reject_promise("by", why)? }
+    fn peek(mut ctx: restate.SharedWorkflowContext) -> Option<str> fails { restate.Error } { ctx.peek_promise<str>("by")? }
+    fn notes(mut ctx: restate.SharedWorkflowContext) -> Vec<str> fails { restate.Error } {
+        let notes: Vec<str> = [ctx.key(), ctx.get<str>("asked")? ?? "not asked"]
+        for name in ctx.state_keys()? { notes.push(name.clone()) }
+        notes
+    }
 }
 
 fn options() -> restate.Options needs { std.sys.Env } {

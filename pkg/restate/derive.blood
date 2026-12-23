@@ -3,14 +3,14 @@
 /// ```blood
 /// @derive(restate.Object)
 /// pub shareable service Counter {
-///     fn add(mut ctx: restate.Context, delta: i64) -> i64 fails { restate.Error };
-///     @restate.shared
-///     fn get(mut ctx: restate.Context) -> i64 fails { restate.Error };
+///     fn add(mut ctx: restate.ObjectContext, delta: i64) -> i64 fails { restate.Error };
+///     fn get(mut ctx: restate.SharedObjectContext) -> i64 fails { restate.Error };
 /// }
 /// ```
 ///
-/// A handler takes the context, then at most one input, and may fail with [[Error]]. Input and output
-/// travel as JSON, so their types need `std.Json`. The derive writes, for a service `T`:
+/// A handler takes a context, then at most one input, and may fail with [[Error]]. The context's type
+/// says how the handler runs, and what it may do: see [[HandlerKind]]. Input and output travel as
+/// JSON, so their types need `std.Json`. The derive writes, for a service `T`:
 ///
 /// - `layer T.Bind`: adds it to the [[Dispatch]] chain that [[serve]] runs.
 /// - `T.Client.op(mut ctx, input)`: calls a handler and waits.
@@ -21,18 +21,15 @@
 /// For an object or a workflow, each of them takes the key before the input.
 namespace restate
 
-/// Marks a virtual object's handler that may run alongside others, with read-only state.
-pub trait shared {}
-
 /// Overrides the name Restate knows a service or handler by: `@restate.name(is: "greetUser")`.
 pub trait name {}
 
-/// Derives a stateless service.
+/// Derives a stateless service, whose handlers take a [[Context]].
 @deriver(
     derive_service,
     outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
-        shared, name, Context, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        name, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
         restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
         restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
@@ -40,12 +37,13 @@ pub trait name {}
 )
 pub trait Service {}
 
-/// Derives a virtual object. Handlers run one at a time per key unless marked `@restate.shared`.
+/// Derives a virtual object. Handlers run one at a time per key with an [[ObjectContext]], or alongside
+/// others with a [[SharedObjectContext]].
 @deriver(
     derive_object,
     outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
-        shared, name, Context, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        name, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
         restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
         restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
@@ -53,12 +51,13 @@ pub trait Service {}
 )
 pub trait Object {}
 
-/// Derives a workflow: `run` executes once per key, and every other handler is shared.
+/// Derives a workflow: `run` takes a [[WorkflowContext]] and executes once per key, and every other
+/// handler takes a [[SharedWorkflowContext]].
 @deriver(
     derive_workflow,
     outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
-        shared, name, Context, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        name, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
         restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
         restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
@@ -137,14 +136,49 @@ priv fn renamed(owner: str, attrs: [std.meta.Attr], marker: std.meta.Def) -> Opt
     .None
 }
 
+/// The context a handler of each kind takes, and the [[Dispatch]] op that runs it.
+priv fn context_name(k: HandlerKind) -> str {
+    match k {
+        .Unkeyed => "restate.Context",
+        .Exclusive => "restate.ObjectContext",
+        .SharedObject => "restate.SharedObjectContext",
+        .Run => "restate.WorkflowContext",
+        .SharedWorkflow => "restate.SharedWorkflowContext",
+    }
+}
+priv fn invoke_name(k: HandlerKind) -> str {
+    match k {
+        .Unkeyed => "invoke",
+        .Exclusive => "invoke_object",
+        .SharedObject => "invoke_shared_object",
+        .Run => "invoke_workflow",
+        .SharedWorkflow => "invoke_shared_workflow",
+    }
+}
+
+/// Reads the handler's kind off its first parameter.
+priv fn context_kind(s: std.meta.Schema, kind: ServiceKind, op: str, params: [std.meta.ParamSig]) -> HandlerKind fails { std.meta.Refused } {
+    let allowed: Vec<HandlerKind> = match kind {
+        .Service => [.Unkeyed],
+        .Object => [.Exclusive, .SharedObject],
+        .Workflow => if op == "run" { [.Run] } else { [.SharedWorkflow] },
+    }
+    if params.len() > 0 && std.meta.is_inout(params[0].convention) && node(s, params[0].ty) is std.meta.TyNode.Named { def, .. } {
+        for k in allowed { if std.meta.declared_use(s, context_name(k))?.id == def.id { return k } }
+    }
+    fail refused(op, match kind {
+        .Service => "a service handler's first parameter must be `mut ctx: restate.Context`",
+        .Object => "an object handler's first parameter must be `mut ctx: restate.ObjectContext`, or `restate.SharedObjectContext` to run alongside others with read-only state",
+        .Workflow => if op == "run" { "`run`'s first parameter must be `mut ctx: restate.WorkflowContext`" }
+            else { "a workflow handler other than `run` must take `mut ctx: restate.SharedWorkflowContext` first" },
+    })
+}
+
 priv fn plan_op(s: std.meta.Schema, kind: ServiceKind, op: std.meta.OpSig) -> Op fails { std.meta.Refused } {
     let id: str = op.sig.name.clone()
-    let context = std.meta.declared_use(s, "restate.Context")?
     let error = std.meta.declared_use(s, "restate.Error")?
     let params = op.sig.params
-    let takes_ctx = params.len() > 0 && std.meta.is_inout(params[0].convention)
-        && node(s, params[0].ty) is std.meta.TyNode.Named { def, .. } && def.id == context.id
-    if !takes_ctx { fail refused(id, "a handler's first parameter must be `mut ctx: restate.Context`") }
+    let handler_kind = context_kind(s, kind, id, params)?
     if params.len() > 2 { fail refused(id, "a handler takes at most one input after `ctx`; group several in a struct") }
     for e in op.sig.fails {
         if e.id != error.id { fail refused(id, "a handler may only fail with `restate.Error`") }
@@ -156,14 +190,6 @@ priv fn plan_op(s: std.meta.Schema, kind: ServiceKind, op: std.meta.OpSig) -> Op
         if node(s, p.ty) is std.meta.TyNode.Slice { .. } { fail refused(id, "take a `Vec<T>` instead of a slice, since the input is decoded from JSON") }
         let ty = match s.types[p.ty.id] { std.meta.TyNode.View { elem } => elem, _ => p.ty }
         input = .Some(OpInput { ty, by_move: !std.meta.is_read(p.convention) })
-    }
-    let shared = std.meta.declared_use(s, "restate.shared")?
-    let is_shared = for a in op.attrs { if a.by.id == shared.id { break true } } else { false }
-    if is_shared && kind != .Object { fail refused(id, "`@restate.shared` only applies to a virtual object's handlers") }
-    let handler_kind: HandlerKind = match kind {
-        .Service => .Unkeyed,
-        .Object => if is_shared { .Shared } else { .Exclusive },
-        .Workflow => if id == "run" { .Run } else { .Shared },
     }
     let public_name = renamed(id, op.attrs, std.meta.declared_use(s, "restate.name")?)? ?? id
     if !valid_name(public_name, false) { fail refused(id, "Restate handler names consist of letters, digits and `_`, unlike `${public_name}`") }
@@ -242,7 +268,7 @@ priv fn named(mut b: std.meta.Builder, def: std.meta.Def, move args: Vec<std.met
 }
 
 priv fn kind_code(k: ServiceKind) -> u8 { match k { .Service => 0, .Object => 1, .Workflow => 2 } }
-priv fn handler_code(k: HandlerKind) -> u8 { match k { .Unkeyed => 0, .Exclusive => 1, .Shared => 2, .Run => 3 } }
+priv fn handler_code(k: HandlerKind) -> u8 { match k { .Unkeyed => 0, .Exclusive => 1, .SharedObject => 2, .Run => 3, .SharedWorkflow => 4 } }
 
 /// `layer {T}.Bind: Dispatch needs { T, Dispatch }`, which asks the layer below about anything else.
 priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.meta.Item fails { std.meta.Refused } {
@@ -264,27 +290,34 @@ priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.
     let unit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit })
     let describe = block(mut b, move stmts, unit)
 
+    let ops: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "describe", overflow: .Default, body: describe }]
+    for k in [HandlerKind.Unkeyed, .Exclusive, .SharedObject, .Run, .SharedWorkflow] {
+        ops.push(std.meta.ImplFn { name: invoke_name(k), overflow: .Default, body: invoke_body(s, mut b, p, k)? })
+    }
+    std.meta.Item.Layer {
+        name: "${p.short_name}.Bind",
+        params: [],
+        needs: [named(mut b, s.target, []), named(mut b, dispatch, [])],
+        ops,
+        target: .Some(dispatch),
+    }
+}
+
+/// Runs the handler of kind `kind` that was asked for, if it is one of ours.
+priv fn invoke_body(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, kind: HandlerKind) -> std.meta.Expr fails { std.meta.Refused } {
+    let dispatch = std.meta.declared_use(s, "restate.Dispatch")?
     let rest: Vec<std.meta.CallArg> = [read_local(mut b, "service"), read_local(mut b, "handler"), mut_local(mut b, "ctx"), read_local(mut b, "input")]
-    let below = member(mut b, dispatch, "invoke", move rest)
+    let below = member(mut b, dispatch, invoke_name(kind), move rest)
     let invoke = propagate(mut b, below)
     let matches = std.meta.declared_use(s, "restate.derived.matches")?
     for op in p.ops {
+        if op.kind != kind { continue }
         let ours: Vec<std.meta.CallArg> = [read_local(mut b, "service"), read_local(mut b, "handler"), lit(mut b, p.name.clone()), lit(mut b, op.name.clone())]
         let cond = call(mut b, matches, [], move ours)
         let then = invoke_op(s, mut b, op)?
         invoke = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond, then_branch: then, else_branch: invoke })
     }
-
-    std.meta.Item.Layer {
-        name: "${p.short_name}.Bind",
-        params: [],
-        needs: [named(mut b, s.target, []), named(mut b, dispatch, [])],
-        ops: [
-            std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
-            std.meta.ImplFn { name: "invoke", overflow: .Default, body: invoke },
-        ],
-        target: .Some(dispatch),
-    }
+    invoke
 }
 
 /// `output(T.op(mut ctx, input(bytes)?)?)`

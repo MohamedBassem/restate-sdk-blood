@@ -4,16 +4,19 @@ namespace restate
 @derive(Copy, Eq, Show)
 pub enum ServiceKind { Service, Object, Workflow }
 
-/// How calls to one key interleave. A plain service has no keys, so its handlers are `.Unkeyed`.
+/// What a handler may do, which its context type says.
 @derive(Copy, Eq, Show)
 pub enum HandlerKind {
+    /// [[Context]]: a service's handler, which has no key.
     Unkeyed,
-    /// One call at a time per key, with write access to its state.
+    /// [[ObjectContext]]: one call at a time per key, with write access to its state.
     Exclusive,
-    /// Any number at once, with read-only state.
-    Shared,
-    /// The body of a workflow, which runs once per key.
+    /// [[SharedObjectContext]]: any number at once, with read-only state.
+    SharedObject,
+    /// [[WorkflowContext]]: the body of a workflow, which runs once per key.
     Run,
+    /// [[SharedWorkflowContext]]: a workflow's other handlers, with read-only state.
+    SharedWorkflow,
 }
 
 pub struct HandlerDef {
@@ -37,18 +40,30 @@ pub struct ServiceDef {
 /// `@derive(restate.Service)` writes a layer `{T}.Bind` that adds one service and passes the rest on,
 /// so stack as many as you like, in any order:
 /// `provide { restate.Dispatch.None, Greeter.Bind, Counter.Bind }`.
+///
+/// The `invoke` ops run one handler, each for its own [[HandlerKind]]: JSON in, JSON out, and empty
+/// for `()`.
 pub shareable service Dispatch {
     fn describe(mut out: Vec<ServiceDef>);
-    /// Runs one handler: JSON in, JSON out, and empty for `()`.
     fn invoke(service: str, handler: str, mut ctx: Context, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_object(service: str, handler: str, mut ctx: ObjectContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_shared_object(service: str, handler: str, mut ctx: SharedObjectContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_workflow(service: str, handler: str, mut ctx: WorkflowContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_shared_workflow(service: str, handler: str, mut ctx: SharedWorkflowContext, input: [u8]) -> Vec<u8> fails { Error };
+}
+
+priv fn no_handler(service: str, handler: str) -> Error {
+    .Terminal { code: 404u16, message: "no handler `${service}/${handler}`" }
 }
 
 /// The end of the chain: serves nothing.
 pub layer restate.Dispatch.None: Dispatch {
     fn describe(mut _out: Vec<ServiceDef>) {}
-    fn invoke(service: str, handler: str, mut _ctx: Context, _input: [u8]) -> Vec<u8> fails { Error } {
-        fail Error.Terminal { code: 404u16, message: "no handler `${service}/${handler}`" }
-    }
+    fn invoke(service: str, handler: str, mut _ctx: Context, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_object(service: str, handler: str, mut _ctx: ObjectContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_shared_object(service: str, handler: str, mut _ctx: SharedObjectContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_workflow(service: str, handler: str, mut _ctx: WorkflowContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_shared_workflow(service: str, handler: str, mut _ctx: SharedWorkflowContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
 }
 
 // ── Discovery ───────────────────────────────────────────────────────────────────────────────
@@ -90,7 +105,7 @@ priv struct ManifestJson {
 priv fn handler_json(h: HandlerDef) -> HandlerJson {
     HandlerJson {
         name: h.name.clone(),
-        ty: match h.kind { .Unkeyed => "", .Exclusive => "EXCLUSIVE", .Shared => "SHARED", .Run => "WORKFLOW" },
+        ty: match h.kind { .Unkeyed => "", .Exclusive => "EXCLUSIVE", .Run => "WORKFLOW", .SharedObject | .SharedWorkflow => "SHARED" },
         documentation: h.doc.clone(),
         input: if h.takes_input { PayloadJson { required: .Some(true), content_type: JSON } } else { PayloadJson {} },
         output: if h.returns_output { PayloadJson { content_type: JSON } } else { PayloadJson {} },

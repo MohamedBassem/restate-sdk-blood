@@ -1,0 +1,135 @@
+/// The contexts of virtual objects and workflows. Each wraps a [[Context]] and adds only what Restate
+/// allows that kind of handler, so writing state from a shared handler doesn't compile.
+///
+/// Durable calls, generated clients and helper functions take the plain context: `ctx.base.sleep(d)`,
+/// `Counter.Client.add(mut ctx.base, "ann", 1)`.
+namespace restate
+
+/// For a virtual object's handlers that run one at a time per key: reads and writes state.
+pub linear struct ObjectContext { pub base: Context, priv key: str }
+
+/// For a virtual object's handlers that run alongside others: reads state.
+pub linear struct SharedObjectContext { pub base: Context, priv key: str }
+
+/// For a workflow's `run`: reads and writes state, and uses promises.
+pub linear struct WorkflowContext { pub base: Context, priv key: str }
+
+/// For a workflow's other handlers: reads state and uses promises.
+pub linear struct SharedWorkflowContext { pub base: Context, priv key: str }
+
+// ── ObjectContext ───────────────────────────────────────────────────────────────────────────
+
+pub fn ObjectContext.key(ctx: ObjectContext) -> str { ctx.key.clone() }
+
+/// The object's value under `key`, or `.None` when it was never set.
+pub fn ObjectContext.get<T: std.Json>(mut ctx: ObjectContext, key: str) -> Option<T> needs { Runtime } fails { Error } { ctx.base.get<T>(key)? }
+pub fn ObjectContext.state_keys(mut ctx: ObjectContext) -> Vec<str> needs { Runtime } fails { Error } { ctx.base.state_keys()? }
+pub fn ObjectContext.set<T: std.Json>(mut ctx: ObjectContext, key: str, value: T) needs { Runtime } fails { Error } { ctx.base.set<T>(key, value)? }
+pub fn ObjectContext.clear(mut ctx: ObjectContext, key: str) needs { Runtime } fails { Error } { ctx.base.clear(key)? }
+pub fn ObjectContext.clear_all(mut ctx: ObjectContext) needs { Runtime } fails { Error } { ctx.base.clear_all()? }
+
+// ── SharedObjectContext ─────────────────────────────────────────────────────────────────────
+
+pub fn SharedObjectContext.key(ctx: SharedObjectContext) -> str { ctx.key.clone() }
+
+/// The object's value under `key`, or `.None` when it was never set.
+pub fn SharedObjectContext.get<T: std.Json>(mut ctx: SharedObjectContext, key: str) -> Option<T> needs { Runtime } fails { Error } { ctx.base.get<T>(key)? }
+pub fn SharedObjectContext.state_keys(mut ctx: SharedObjectContext) -> Vec<str> needs { Runtime } fails { Error } { ctx.base.state_keys()? }
+
+// ── WorkflowContext ─────────────────────────────────────────────────────────────────────────
+
+pub fn WorkflowContext.key(ctx: WorkflowContext) -> str { ctx.key.clone() }
+
+/// The workflow's value under `key`, or `.None` when it was never set.
+pub fn WorkflowContext.get<T: std.Json>(mut ctx: WorkflowContext, key: str) -> Option<T> needs { Runtime } fails { Error } { ctx.base.get<T>(key)? }
+pub fn WorkflowContext.state_keys(mut ctx: WorkflowContext) -> Vec<str> needs { Runtime } fails { Error } { ctx.base.state_keys()? }
+pub fn WorkflowContext.set<T: std.Json>(mut ctx: WorkflowContext, key: str, value: T) needs { Runtime } fails { Error } { ctx.base.set<T>(key, value)? }
+pub fn WorkflowContext.clear(mut ctx: WorkflowContext, key: str) needs { Runtime } fails { Error } { ctx.base.clear(key)? }
+pub fn WorkflowContext.clear_all(mut ctx: WorkflowContext) needs { Runtime } fails { Error } { ctx.base.clear_all()? }
+
+/// The workflow's durable promise under `name`, once some handler completes it.
+pub fn WorkflowContext.promise<T>(mut ctx: WorkflowContext, name: str) -> Future<T> needs { Runtime } fails { Error } { ctx.base.promise<T>(name)? }
+/// The promise's value right now, or `.None` while it is pending.
+pub fn WorkflowContext.peek_promise<T: std.Json>(mut ctx: WorkflowContext, name: str) -> Option<T> needs { Runtime } fails { Error } { ctx.base.peek_promise<T>(name)? }
+/// Completes the promise; fails `.Terminal` when it already was.
+pub fn WorkflowContext.resolve_promise<T: std.Json>(mut ctx: WorkflowContext, name: str, value: T) needs { Runtime } fails { Error } { ctx.base.resolve_promise<T>(name, value)? }
+pub fn WorkflowContext.reject_promise(mut ctx: WorkflowContext, name: str, reason: str) needs { Runtime } fails { Error } { ctx.base.reject_promise(name, reason)? }
+
+// ── SharedWorkflowContext ───────────────────────────────────────────────────────────────────
+
+pub fn SharedWorkflowContext.key(ctx: SharedWorkflowContext) -> str { ctx.key.clone() }
+
+/// The workflow's value under `key`, or `.None` when it was never set.
+pub fn SharedWorkflowContext.get<T: std.Json>(mut ctx: SharedWorkflowContext, key: str) -> Option<T> needs { Runtime } fails { Error } { ctx.base.get<T>(key)? }
+pub fn SharedWorkflowContext.state_keys(mut ctx: SharedWorkflowContext) -> Vec<str> needs { Runtime } fails { Error } { ctx.base.state_keys()? }
+
+/// The workflow's durable promise under `name`, once some handler completes it.
+pub fn SharedWorkflowContext.promise<T>(mut ctx: SharedWorkflowContext, name: str) -> Future<T> needs { Runtime } fails { Error } { ctx.base.promise<T>(name)? }
+/// The promise's value right now, or `.None` while it is pending.
+pub fn SharedWorkflowContext.peek_promise<T: std.Json>(mut ctx: SharedWorkflowContext, name: str) -> Option<T> needs { Runtime } fails { Error } { ctx.base.peek_promise<T>(name)? }
+/// Completes the promise; fails `.Terminal` when it already was.
+pub fn SharedWorkflowContext.resolve_promise<T: std.Json>(mut ctx: SharedWorkflowContext, name: str, value: T) needs { Runtime } fails { Error } { ctx.base.resolve_promise<T>(name, value)? }
+pub fn SharedWorkflowContext.reject_promise(mut ctx: SharedWorkflowContext, name: str, reason: str) needs { Runtime } fails { Error } { ctx.base.reject_promise(name, reason)? }
+
+// ── What they share ─────────────────────────────────────────────────────────────────────────
+
+// `priv`, so only this file can reach these through `base`.
+
+priv fn Context.get<T: std.Json>(mut ctx: Context, key: str) -> Option<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.state_get(ctx.vm.raw, key, mut handle))?
+    match outcome(ctx, handle)? {
+        .Success { bytes } => .Some(decode<T>(bytes)?),
+        _ => .None,
+    }
+}
+
+priv fn Context.set<T: std.Json>(mut ctx: Context, key: str, value: T) needs { Runtime } fails { Error } {
+    ok(Runtime.state_set(ctx.vm.raw, key, std.json.encode<T>(value)))?
+}
+
+priv fn Context.clear(mut ctx: Context, key: str) needs { Runtime } fails { Error } {
+    ok(Runtime.state_clear(ctx.vm.raw, key))?
+}
+
+priv fn Context.clear_all(mut ctx: Context) needs { Runtime } fails { Error } {
+    ok(Runtime.state_clear_all(ctx.vm.raw))?
+}
+
+priv fn Context.state_keys(mut ctx: Context) -> Vec<str> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.state_keys(ctx.vm.raw, mut handle))?
+    match outcome(ctx, handle)? {
+        .StateKeys { keys } => keys,
+        _ => [],
+    }
+}
+
+priv fn Context.promise<T>(mut ctx: Context, name: str) -> Future<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.promise_get(ctx.vm.raw, name, mut handle))?
+    future<T>(handle)
+}
+
+priv fn Context.peek_promise<T: std.Json>(mut ctx: Context, name: str) -> Option<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.promise_peek(ctx.vm.raw, name, mut handle))?
+    match outcome(ctx, handle)? {
+        .Success { bytes } => .Some(decode<T>(bytes)?),
+        _ => .None,
+    }
+}
+
+priv fn Context.complete_promise(mut ctx: Context, name: str, failure_code: u32, payload: [u8]) needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.promise_complete(ctx.vm.raw, name, failure_code, payload, mut handle))?
+    let _ = outcome(ctx, handle)?
+}
+
+priv fn Context.resolve_promise<T: std.Json>(mut ctx: Context, name: str, value: T) needs { Runtime } fails { Error } {
+    ctx.complete_promise(name, 0, std.json.encode<T>(value))?
+}
+
+priv fn Context.reject_promise(mut ctx: Context, name: str, reason: str) needs { Runtime } fails { Error } {
+    ctx.complete_promise(name, 500, reason)?
+}

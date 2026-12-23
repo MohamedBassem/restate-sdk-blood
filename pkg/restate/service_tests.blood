@@ -4,28 +4,27 @@ namespace restate
 @restate.name(is: "store.Cart")
 pub shareable service Cart {
     /// Adds an item.
-    fn add(mut ctx: Context, item: str) -> u64 fails { Error };
-    @shared
+    fn add(mut ctx: ObjectContext, item: str) -> u64 fails { Error };
     @restate.name(is: "itemCount")
-    fn count(mut ctx: Context) -> u64 fails { Error };
-    fn empty(mut ctx: Context) fails { Error };
+    fn count(mut ctx: SharedObjectContext) -> u64 fails { Error };
+    fn empty(mut ctx: ObjectContext) fails { Error };
 }
 
 layer Cart.Test: Cart {
-    fn add(mut _ctx: Context, item: str) -> u64 fails { Error } { item.len() }
-    fn count(mut _ctx: Context) -> u64 fails { Error } { 2 }
-    fn empty(mut _ctx: Context) fails { Error } {}
+    fn add(mut _ctx: ObjectContext, item: str) -> u64 fails { Error } { item.len() }
+    fn count(mut _ctx: SharedObjectContext) -> u64 fails { Error } { 2 }
+    fn empty(mut _ctx: ObjectContext) fails { Error } {}
 }
 
 @derive(Workflow)
 pub shareable service Order {
-    fn run(mut ctx: Context) fails { Error };
-    fn status(mut ctx: Context) -> str fails { Error };
+    fn run(mut ctx: WorkflowContext) fails { Error };
+    fn status(mut ctx: SharedWorkflowContext) -> str fails { Error };
 }
 
 layer Order.Test: Order {
-    fn run(mut _ctx: Context) fails { Error } {}
-    fn status(mut _ctx: Context) -> str fails { Error } { "new" }
+    fn run(mut _ctx: WorkflowContext) fails { Error } {}
+    fn status(mut _ctx: SharedWorkflowContext) -> str fails { Error } { "new" }
 }
 
 test "derived layers stack into one manifest" {
@@ -39,10 +38,10 @@ test "derived layers stack into one manifest" {
         let order = if first_is_cart { services[1].clone() } else { services[0].clone() }
         assert cart.name == "store.Cart" && cart.kind == .Object && order.kind == .Workflow
         assert cart.handlers[0].name == "add" && cart.handlers[1].name == "itemCount" && cart.handlers[2].name == "empty"
-        assert cart.handlers[0].kind == .Exclusive && cart.handlers[1].kind == .Shared
+        assert cart.handlers[0].kind == .Exclusive && cart.handlers[1].kind == .SharedObject
         assert cart.handlers[0].doc == "Adds an item."
         assert cart.handlers[0].takes_input && !cart.handlers[1].takes_input && !cart.handlers[2].returns_output
-        assert order.handlers[0].kind == .Run && order.handlers[1].kind == .Shared
+        assert order.handlers[0].kind == .Run && order.handlers[1].kind == .SharedWorkflow
         assert manifest([order], 5, 7) == "{\"protocolMode\":\"BIDI_STREAM\",\"minProtocolVersion\":5,\"maxProtocolVersion\":7,\"services\":[{\"name\":\"Order\",\"ty\":\"WORKFLOW\",\"handlers\":[{\"name\":\"run\",\"ty\":\"WORKFLOW\",\"input\":{},\"output\":{}},{\"name\":\"status\",\"ty\":\"SHARED\",\"input\":{},\"output\":{\"contentType\":\"application/json\"}}]}]}"
     }
 }
