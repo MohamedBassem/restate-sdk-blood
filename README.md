@@ -214,3 +214,7 @@ CI runs all of this on Linux x86-64.
 In `pkg/restate`, `server.blood` gives each connection a task that owns the socket. Each running attempt gets a worker task, which talks to the connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its worker until Restate answers or suspends the attempt, so handlers read as straight-line code.
 
 `T.Bind` is an ordinary Blood layer that implements `restate.Dispatch` and also needs one. It answers for `T` and passes everything else to the layer below, which is how several services share an endpoint.
+
+## License
+
+[MIT](LICENSE)
