@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.19
+  RESTATE_VERSION: 1.8.1
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Install restate-server
+        run: |
+          name="restate-server-$(uname -m)-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --remote-name-all "https://github.com/restatedev/restate/releases/download/v$RESTATE_VERSION/$name.tar.xz"{,.sha256}
+          sha256sum --check "$name.tar.xz.sha256"
+          tar -xf "$name.tar.xz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Check the Rust core
+        run: |
+          cargo fmt --check --manifest-path core/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path core/Cargo.toml
+      - run: blood pkg fetch
+      - run: ./scripts/build-core.sh
+      - run: blood test pkg/restate
+      - name: Build the examples and the end-to-end suite
+        run: for p in examples/greeter examples/signup e2e; do blood build "$p" -o "target/$(basename "$p")"; done
+      - run: ./scripts/refused.py
+      - run: ./scripts/e2e.py
+      - run: ./scripts/e2e.py --experimental
