@@ -34,6 +34,8 @@ priv struct Endpoint {
 /// An attempt that is still running.
 priv linear struct Live {
     stream: u32,
+    /// Request bytes passed on that the attempt hasn't taken in yet.
+    held: u64 = 0,
     sink: std.sync.Sink<Inbound>,
 }
 
@@ -59,6 +61,8 @@ priv struct Wire {
 priv const READ_CHUNK: u64 = 65_536
 /// `H2Conn` refuses more than its own window of about 4 MiB at once, even when the peer has room for it.
 priv const SEND_CHUNK: u64 = 1_048_576
+/// How much of a request may wait for its attempt, and so what one stream can make us buffer.
+priv const STREAM_WINDOW: u32 = 1_048_576
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
 priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 1 }
 
@@ -228,7 +232,7 @@ priv fn serve_connection(e: Endpoint, move fd: std.os.Fd)
     defer std.sync.Channel.close_drain(move starts) { move s => s.discard() }
 
     let output = std.bytes.Bytes.new()
-    let config = http.H2Config { max_streams: e.max_concurrent, max_resets: std.u64.MAX, ..http.H2Config.streaming() }
+    let config = http.H2Config { max_streams: e.max_concurrent, max_resets: std.u64.MAX, initial_stream_window: STREAM_WINDOW, ..http.H2Config.streaming() }
     let h2 = http.H2Conn.open(.Server, config, mut output)
     let w = Wire { h2: move h2, input: std.bytes.Bytes.new(), output: move output }
     let events: Vec<std.sys.PollEvent> = []
@@ -270,10 +274,16 @@ priv fn drain_outbox(mut w: Wire, mut live: Vec<Live>, outbox: std.sync.Channel<
         match body {
             .Head { status, headers } => w.head(stream, status, headers),
             .Data { bytes } => if w.reply_index(stream) is .Some(i) { w.replies[i].backlog.push_bytes(bytes) },
+            .Took { n } => if live_index(live, stream) is .Some(i) {
+                live[i].held -= n
+                w.h2.release_stream_capacity(stream, n, mut w.output) ?? ()
+            },
             .End => if w.reply_index(stream) is .Some(i) { w.replies[i].ended = true },
             .Abort => w.break_off(stream),
         }
         if over && live_index(live, stream) is .Some(i) {
+            // Nobody will take in the rest, and the peer may still be busy sending it.
+            w.h2.release_stream_capacity(stream, live[i].held, mut w.output) ?? ()
             if (try live.swap_remove(i)) is .Ok(l) { l.finish() }
         }
     }
@@ -349,10 +359,12 @@ priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.
             },
         },
         .Data { stream, bytes, end_stream } => {
-            w.h2.release_stream_capacity(stream, bytes.len(), mut w.output) ?? ()
             if live_index(live, stream) is .Some(i) {
+                live[i].held += bytes.len()
                 if bytes.len() > 0 { let _ = live[i].sink.send(.Data { bytes }) }
                 if end_stream { let _ = live[i].sink.send(.End) }
+            } else {
+                w.h2.release_stream_capacity(stream, bytes.len(), mut w.output) ?? ()
             }
         },
         .Trailers { stream, .. } => if live_index(live, stream) is .Some(i) { let _ = live[i].sink.send(.End) },

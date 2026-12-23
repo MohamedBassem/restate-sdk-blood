@@ -8,6 +8,8 @@ pub linear struct Context {
     priv vm: Vm,
     priv inlet: std.sync.Channel<Inbound>,
     priv outlet: Outlet,
+    /// Request bytes taken in since the last [[OutboundBody]] `Took`.
+    priv took: u64 = 0,
     priv id: str = "",
     priv headers: Vec<Header> = [],
     priv idempotency_key: Option<str> = .None,
@@ -83,18 +85,28 @@ fn Context.flush(ctx: Context) needs { Runtime } {
     if bytes.len() > 0 { ctx.outlet.send(.Data { bytes }) }
 }
 
+/// Taking request bytes in is worth a message this often, which has to stay below `STREAM_WINDOW`.
+priv const TOOK_STEP: u64 = 65_536
+
 /// Feeds the state machine one message from the runtime, waiting for it.
-fn Context.pump(ctx: Context) needs { Runtime } fails { Error } {
+fn Context.pump(mut ctx: Context) needs { Runtime } fails { Error } {
     let got = try { Option.Some(ctx.inlet.recv()?) } catch { std.sync.ChannelClosed {} => .None }
     match got {
-        .Some(Inbound.Data { bytes }) => ok(Runtime.notify_input(ctx.vm.raw, bytes))?,
+        .Some(Inbound.Data { bytes }) => {
+            ok(Runtime.notify_input(ctx.vm.raw, bytes))?
+            ctx.took += bytes.len()
+            if ctx.took >= TOOK_STEP {
+                ctx.outlet.send(.Took { n: ctx.took })
+                ctx.took = 0
+            }
+        },
         .Some(Inbound.End) => ok(Runtime.notify_input_closed(ctx.vm.raw))?,
         .None => fail Error.AttemptEnded,
     }
 }
 
 /// Drives the state machine until the combination resolves, or until it asks for a run.
-priv fn Context.drive(ctx: Context, combinator: Combinator, handles: [u32]) -> Option<u32> needs { Runtime } fails { Error } {
+priv fn Context.drive(mut ctx: Context, combinator: Combinator, handles: [u32]) -> Option<u32> needs { Runtime } fails { Error } {
     loop {
         match ctx.vm.step(combinator, handles)? {
             .Completed => break .None,
@@ -109,7 +121,7 @@ priv fn Context.drive(ctx: Context, combinator: Combinator, handles: [u32]) -> O
 }
 
 /// Waits for a handle that never leaves the SDK, and takes its result.
-priv fn outcome(ctx: Context, handle: u32) -> Outcome needs { Runtime } fails { Error } {
+priv fn outcome(mut ctx: Context, handle: u32) -> Outcome needs { Runtime } fails { Error } {
     let _ = ctx.drive(.FirstCompleted, [handle])?
     raise(ctx.vm.take(handle)? ?? Outcome.Void)?
 }
@@ -444,7 +456,7 @@ pub fn Context.peek_output_target<O: std.Json>(mut ctx: Context, target: Target)
 priv fn Context.peek_output_raw<O: std.Json>(mut ctx: Context, started: [u8]) -> Option<O> needs { Runtime } fails { Error } {
     let handle: u32 = 0
     ok(Runtime.invocation_output(ctx.vm.raw, started, mut handle))?
-    decode_present<O>(outcome(ctx, handle)?)?
+    decode_present<O>(outcome(mut ctx, handle)?)?
 }
 
 // ── Signals ─────────────────────────────────────────────────────────────────────────────────
@@ -550,7 +562,7 @@ pub fn Context.run_result_with<T: std.Json>(mut ctx: Context, name: str, policy:
         }
         ok(Runtime.propose_run(ctx.vm.raw, handle, kind, code, payload, elapsed_ms, next.encode()))?
     }
-    decode_outcome<T>(outcome(ctx, handle)?)?
+    decode_outcome<T>(outcome(mut ctx, handle)?)?
 }
 
 // ── Awakeables ──────────────────────────────────────────────────────────────────────────────
