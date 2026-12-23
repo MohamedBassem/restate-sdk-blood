@@ -8,30 +8,27 @@ struct Job {
     headers: Vec<Header>,
 }
 
-/// An attempt waiting for a worker.
+/// An attempt waiting for a thread.
 linear struct Start {
     job: Job,
     inlet: std.sync.Channel<Inbound>,
     outlet: Outlet,
+    crew: Crew,
 }
 
 fn Start.discard(move s: Start) {
-    let Start { inlet, outlet, .. } = move s
+    let Start { inlet, outlet, crew, .. } = move s
     std.sync.Channel.release(move inlet)
     outlet.release()
+    crew.release()
 }
 
 priv struct HandlerInput { key: str, body: Vec<u8> }
 
-/// Runs attempts one after the other until `starts` closes.
-fn work(starts: std.sync.Channel<Start>) needs { Runtime, Dispatch } {
-    while (try starts.recv()) is .Ok(s) { run_attempt(move s) }
-}
-
 /// Runs one attempt from request to response. It always ends the response, so the connection can
 /// retire the stream.
-priv fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
-    let Start { job, inlet, outlet } = move start
+fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
+    let Start { job, inlet, outlet, crew } = move start
     let vm = try { Vm.open(job.headers)? } catch {
         VmRefused { code, message } => {
             outlet.send(.Head { status: code, headers: [Header { name: "content-type", value: "text/plain" }] })
@@ -39,10 +36,12 @@ priv fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
             outlet.send(.End)
             outlet.release()
             std.sync.Channel.release(move inlet)
+            std.sync.Shared.with_mutex(crew.roster) { mut r => r.exit(false) }
+            crew.release()
             return
         }
     }
-    let ctx = Context { vm: move vm, inlet: move inlet, outlet: move outlet }
+    let ctx = Context { vm: move vm, inlet: move inlet, outlet: move outlet, crew: move crew }
     // When a step fails, the state machine has already queued whatever the runtime should hear about it.
     let clean = false
     if (try ctx.begin()) is .Ok(input) {
@@ -62,10 +61,12 @@ priv fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
 }
 
 fn Context.close(move ctx: Context) needs { Runtime } {
-    let Context { vm, inlet, outlet, .. } = move ctx
+    let Context { vm, inlet, outlet, crew, leaving, .. } = move ctx
     vm.close()
     std.sync.Channel.release(move inlet)
     outlet.release()
+    std.sync.Shared.with_mutex(crew.roster) { mut r => r.exit(leaving) }
+    crew.release()
 }
 
 /// Answers the request and reads the handler's input.

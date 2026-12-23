@@ -8,6 +8,9 @@ pub linear struct Context {
     priv vm: Vm,
     priv inlet: std.sync.Channel<Inbound>,
     priv outlet: Outlet,
+    priv crew: Crew,
+    /// Whether the attempt was told to suspend.
+    priv leaving: bool = false,
     /// Request bytes taken in since the last [[OutboundBody]] `Took`.
     priv took: u64 = 0,
     priv id: str = "",
@@ -102,9 +105,24 @@ fn Context.pump(mut ctx: Context) needs { Runtime } fails { Error } {
                 ctx.took = 0
             }
         },
-        .Some(Inbound.End) => ok(Runtime.notify_input_closed(ctx.vm.raw))?,
+        // Without input to wait for, the state machine suspends at the next wait.
+        .Some(Inbound.End | Inbound.Suspend) => ok(Runtime.notify_input_closed(ctx.vm.raw))?,
         .None => fail Error.AttemptEnded,
     }
+}
+
+/// [[Context.pump]] for a handler's wait, which ends early when the thread is needed elsewhere.
+priv fn Context.pump_parked(mut ctx: Context) needs { Runtime } fails { Error } {
+    if ctx.leaving { return ctx.pump()? }
+    let got = std.sync.Shared.with_mutex(ctx.crew.roster) { mut r => r.park(ctx.inlet.sink()) }
+    let .Some(ticket) = got else {
+        ctx.leaving = true
+        ok(Runtime.notify_input_closed(ctx.vm.raw))?
+        return
+    }
+    let pumped = try ctx.pump()
+    ctx.leaving = !std.sync.Shared.with_mutex(ctx.crew.roster) { mut r => r.unpark(ticket) }
+    pumped?
 }
 
 /// Drives the state machine until the combination resolves, or until it asks for a run.
@@ -116,7 +134,7 @@ priv fn Context.drive(mut ctx: Context, combinator: Combinator, handles: [u32]) 
             .Cancelled => fail Error.Terminal { code: CANCELLED, message: "cancelled" },
             .NeedInput => {
                 ctx.flush()
-                ctx.pump()?
+                ctx.pump_parked()?
             },
         }
     }

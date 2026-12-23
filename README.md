@@ -219,7 +219,8 @@ try { ctx.call(Payments.Request.charge(order))? } catch {
 ## Known limits
 
 - **A trap kills the process.** Blood can't catch an out-of-bounds index or an integer overflow, so one bad handler takes down every invocation in the process. Restate retries them once something restarts it. Run it under a supervisor.
-- **An active attempt can hold a thread.** One connection runs up to `Options.max_concurrent` attempts at once, 200 by default. Blood's thread pool stops growing at about 256, or 16 per CPU if that is more. Suspended invocations cost nothing.
+- **An active attempt holds a thread.** Blood's thread pool stops growing at about 256, or 16 per CPU if that is more, and connections need some of them too. When they run out, the attempt that has waited longest for Restate suspends to make room, and replays later. Work inside a `run` can't make room, so many slow ones at once hold everything else up.
+- **About 1,800 active attempts per process.** A connection holds a thread as well, and Restate puts at most 16 attempts on one unless you raise `http2-streams-per-connection-limit`. Connections get half of the threads. The endpoint refuses any more, and Restate retries.
 - **No closures in a layer op that returns `str`.** Blood 0.0.19 refuses them with "a closure is second-class". Move the body to a plain function that `needs { restate.Runtime }` and call that. [`e2e/main.blood`](e2e/main.blood) does this in `gives_up`.
 - **Cleartext HTTP/2 only.** Put a proxy in front for TLS. There is no HTTP/1.1 and no Lambda support.
 - **JSON only.** Discovery doesn't include JSON schemas, so the Restate UI can't show the shape of your inputs.
@@ -245,7 +246,7 @@ CI runs all of this on Linux x86-64.
 
 `core/` compiles to a static library. It keeps each invocation's state machine behind a `u64` handle and does no I/O.
 
-In `pkg/restate`, `server.blood` gives each connection a task that owns the socket. Each running attempt gets a worker task, which talks to the connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its worker until Restate answers or suspends the attempt, so handlers read as straight-line code.
+In `pkg/restate`, `crew.blood` shares the process's threads out. `server.blood` gives each connection one, which owns the socket. Each running attempt gets another, and talks to its connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its thread until Restate answers, or until either side suspends the attempt, so handlers read as straight-line code.
 
 After changing the public methods of `Context` in `context.blood`, run `python3 scripts/forward.py` to regenerate `forward.blood`. The generated methods delegate to the same context and keep state and promise access specific to each handler kind.
 

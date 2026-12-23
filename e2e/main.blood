@@ -14,6 +14,9 @@ pub shareable service Suite {
     fn renamed(mut ctx: restate.Context) -> str fails { restate.Error };
     fn blob(mut ctx: restate.Context, text: str) -> str fails { restate.Error };
     fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
+    /// A nap that Restate never suspends.
+    @restate.options(inactivity_timeout: "10m")
+    fn doze(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
     fn terminal(mut ctx: restate.Context) -> str fails { restate.Error };
     /// Fails `n` times with a retryable error, then returns how many attempts ran.
     fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
@@ -173,6 +176,10 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
         ctx.call(Store.Request.get("blob"))? ?? ""
     }
     fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } {
+        ctx.sleep(std.time.millis(ms))?
+        "rested"
+    }
+    fn doze(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } {
         ctx.sleep(std.time.millis(ms))?
         "rested"
     }
