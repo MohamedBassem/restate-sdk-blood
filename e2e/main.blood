@@ -53,6 +53,18 @@ pub shareable service Suite {
     fn metadata(mut ctx: restate.Context) -> Vec<str> fails { restate.Error };
     fn scoped(mut ctx: restate.Context, scope: str) -> Vec<Option<str>> fails { restate.Error };
     fn scope_is(mut ctx: restate.Context) -> Vec<Option<str>> fails { restate.Error };
+    // Named like the endpoint's own routes.
+    fn health(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn discover(mut ctx: restate.Context) -> str fails { restate.Error };
+    /// Peeks at a handler that returns nothing, before and after it is done.
+    fn peek_nothing(mut ctx: restate.Context) -> Vec<bool> fails { restate.Error };
+    /// The winners among a slow and a fast timer: while they run, then with both done.
+    fn winners(mut ctx: restate.Context) -> Vec<u64> fails { restate.Error };
+    /// Returns `mib` MiB of text.
+    fn large(mut ctx: restate.Context, mib: u64) -> str fails { restate.Error };
+    /// Reads no input for `ms`.
+    fn busy(mut ctx: restate.Context, ms: i64) fails { restate.Error };
+    fn rest(mut ctx: restate.Context) fails { restate.Error };
 }
 
 /// Its settings show up in the admin API.
@@ -148,7 +160,7 @@ layer Tuned.Live: Tuned needs { restate.Runtime } {
     fn reveals(mut ctx: restate.Context) -> str fails { restate.Error } { Tuned.Client.hidden(mut ctx)? }
 }
 
-layer Suite.Live: Suite needs { restate.Runtime, Tally } {
+layer Suite.Live: Suite needs { restate.Runtime, Tally, std.sys.Clock } {
     fn echo(mut _ctx: restate.Context, p: Pair) -> Pair fails { restate.Error } { p.clone() }
     fn nothing(mut _ctx: restate.Context) fails { restate.Error } {}
     fn renamed(mut _ctx: restate.Context) -> str fails { restate.Error } { "ok" }
@@ -369,6 +381,26 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally } {
         ctx.wait(move response)?
     }
     fn scope_is(mut ctx: restate.Context) -> Vec<Option<str>> fails { restate.Error } { [ctx.scope(), ctx.limit_key()] }
+    fn health(mut _ctx: restate.Context) -> str fails { restate.Error } { "healthy" }
+    fn discover(mut _ctx: restate.Context) -> str fails { restate.Error } { "discovered" }
+    fn rest(mut ctx: restate.Context) fails { restate.Error } { ctx.sleep(std.time.millis(400))? }
+    fn peek_nothing(mut ctx: restate.Context) -> Vec<bool> fails { restate.Error } {
+        let c = Suite.Start.rest(mut ctx)?
+        let id = ctx.id_of(c.invocation())?
+        let early = ctx.peek_output<Option<bool>>(id)? is .None
+        let response = c.response
+        ctx.wait_unit(move response)?
+        [early, ctx.peek_output<Option<bool>>(id)? is .Some(_)]
+    }
+    fn winners(mut ctx: restate.Context) -> Vec<u64> fails { restate.Error } {
+        let slow = ctx.timer(std.time.millis(500))?.handle()
+        let fast = ctx.timer(std.time.millis(50))?.handle()
+        let running = ctx.wait_any([slow, fast])?
+        ctx.wait_all([slow, fast])?
+        [running, ctx.wait_any([slow, fast])?, ctx.wait_any_ok([slow, fast])? ?? 9]
+    }
+    fn large(mut _ctx: restate.Context, mib: u64) -> str fails { restate.Error } { std.text.repeat("0123456789abcdef", mib * 65_536) }
+    fn busy(mut _ctx: restate.Context, ms: i64) fails { restate.Error } { std.sys.Clock.sleep(std.time.millis(ms)) }
 }
 
 layer Store.Live: Store needs { restate.Runtime } {

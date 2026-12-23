@@ -56,6 +56,25 @@ def ok(path, body=None, **kw):
     return got
 
 
+def field(number, value):
+    """One protobuf field: a varint or length-delimited bytes."""
+    def varint(n):
+        return bytes([n & 127 | 128]) + varint(n >> 7) if n > 127 else bytes([n])
+    return varint(number << 3) + varint(value) if isinstance(value, int) else varint(number << 3 | 2) + varint(len(value)) + value
+
+
+def attempt(handler, body, upload=0, seconds=8):
+    """Runs one attempt of a Suite handler the way the server does, but with curl as the client."""
+    message = lambda ty, data: ty.to_bytes(2, "big") + b"\0\0" + len(data).to_bytes(4, "big") + data
+    start = message(0x0000, field(1, b"0123456789abcdefghijklmn") + field(2, b"inv_test") + field(3, 1) + field(9, 7))
+    request = start + message(0x0400, field(14, field(1, body.encode())))
+    # The header of a message that never completes, so that more input is always welcome.
+    request += b"\x04\x00\0\0\x7f\xff\xff\xff" + bytes(upload) if upload else b""
+    curl = ["curl", "-s", "--http2-prior-knowledge", "-T", "-", "-X", "POST", "-o", os.devnull, "-m", str(seconds), "-w", "%{size_download} %{http_code} %{size_upload}",
+            "-H", "content-type: application/vnd.restate.invocation.v5", f"http://127.0.0.1:{SDK}/invoke/Suite/{handler}"]
+    return subprocess.run(curl, input=request, capture_output=True, timeout=seconds + 5).stdout.decode()
+
+
 def key():
     return uuid.uuid4().hex
 
@@ -158,6 +177,36 @@ def case_calls():
 
 def case_looks_twice():
     eq(ok("Suite/looks_twice", key(), timeout=15), [True] * 4)
+
+
+def case_names_like_routes():
+    eq(ok("Suite/health", timeout=8), "healthy")
+    eq(ok("Suite/discover", timeout=8), "discovered")
+
+
+def case_peek_nothing():
+    eq(ok("Suite/peek_nothing"), [True, True])
+
+
+def case_winners():
+    # With both done, the first of the arguments wins.
+    eq(ok("Suite/winners"), [1, 0, 0])
+
+
+def case_large_response():
+    """curl grants the stream a window beyond what Blood's HTTP/2 sends in one go."""
+    size, code, _ = attempt("large", "8").split()
+    assert code == "200" and int(size) > 8 << 20, f"got {size} bytes with status {code}"
+
+
+def case_backpressure():
+    """A handler that reads no input gets no more of it than a stream's window."""
+    start = time.time()
+    sent = int(attempt("busy", "2500", upload=64 << 20, seconds=2).split()[2])
+    assert 0 < sent < 4 << 20, f"took {sent} bytes without reading them"
+    # A handler that is done lets the rest of its request drain.
+    size, code, sent = attempt("nothing", "", upload=8 << 20).split()
+    assert code == "200" and int(sent) > 8 << 20, (size, code, sent)
 
 
 def case_wait_ok():
