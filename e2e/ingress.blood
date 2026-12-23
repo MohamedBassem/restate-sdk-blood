@@ -30,25 +30,32 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
     expect_same(restate.Ingress.attach_target<i64>(Store.Target.add(k).with_idempotency_key(once))?, 2)?
     expect_same(restate.Ingress.call(Store.Request.count(k))?, 2)?
 
-    // Sends, and looking at them.
+    // Sends, status, and looking at them.
     let started = std.sys.Clock.now()
     let nap = restate.Ingress.send_after(Suite.Request.nap(100), std.time.millis(900))?
     expect(nap.is_new && nap.id.starts_with("inv_"), "send")?
+    expect_same(restate.Ingress.status(nap.id)?, .Created)?
     expect_same(restate.Ingress.peek(nap)?, .None)?
     expect_same(restate.Ingress.wait(nap)?, "rested")?
     // Less than the full second, since Restate and the handler round to milliseconds.
     expect(std.sys.Clock.now() - started >= 800_000_000, "the delay was ignored")?
+    expect_same(restate.Ingress.status(nap.id)?, .Succeeded)?
     expect_same(restate.Ingress.peek(nap)?, .Some("rested"))?
     expect_same(restate.Ingress.attach<str>(nap.id)?, "rested")?
-    let nothing = restate.Ingress.send(Suite.Request.rest())?
+    let nothing = restate.Ingress.send(Suite.Request.rest().with_idempotency_key("${once}-unit"))?
     restate.Ingress.wait(nothing)?
-    expect(restate.Ingress.peek_output<Option<bool>>(nothing.id)? is .Some(_), "a finished handler without output")?
+    expect(restate.Ingress.peek_output_unit(nothing.id)?, "a finished handler without output")?
+    restate.Ingress.attach_unit(nothing.id)?
+    let unit_target = Suite.Target.rest().with_idempotency_key("${once}-unit")
+    expect(restate.Ingress.peek_output_target_unit(unit_target)?, "a finished unit target")?
+    restate.Ingress.attach_target_unit(unit_target)?
 
     // A workflow by its key.
     let run = restate.Ingress.send(Approval.Request.run(k))?
     expect_same(restate.Ingress.peek_output_target<str>(Approval.Target.run(k))?, .None)?
     restate.Ingress.call(Approval.Request.approve(k, "ann"))?
     expect_same(restate.Ingress.wait(run)?, "approved by ann")?
+    expect_same(restate.Ingress.status_target(Approval.Target.run(k))?, .Succeeded)?
     expect_same(restate.Ingress.attach_target<str>(Approval.Target.run(k))?, "approved by ann")?
     expect(!restate.Ingress.send(Approval.Request.run(k))?.is_new, "a workflow ran twice")?
 
@@ -57,14 +64,17 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
         let key = "${k}-${resolve}"
         let waiting = restate.Ingress.send(Suite.Request.awakeable(key))?
         let id = wait_for_value(key)?
+        expect_same(restate.Ingress.status(waiting.id)?, .Started)?
         if resolve { restate.Ingress.resolve_awakeable(id, "hi")? } else { restate.Ingress.reject_awakeable(id, "no")? }
         let got = try restate.Ingress.wait(waiting)
-        let want: Result<str, restate.IngressError> = if resolve { .Ok("hi") } else { .Err(restate.IngressError.Terminal { code: 500u16, message: "no", metadata: [] }) }
+        let want: Result<str, restate.IngressError> = if resolve { .Ok("hi") } else { .Err(restate.IngressError.Terminal { code: 500u16, message: "no" }) }
         expect_same(got, want)?
+        let want_status: restate.InvocationStatus = if resolve { .Succeeded } else { .Failed { code: 500u16, message: "no" } }
+        expect_same(restate.Ingress.status(waiting.id)?, want_status)?
     }
 
     // Failures.
-    expect_same(try restate.Ingress.call(Suite.Request.terminal()), .Err(restate.IngressError.Terminal { code: 418u16, message: "I'm a teapot", metadata: [] }))?
+    expect_same(try restate.Ingress.call(Suite.Request.terminal()), .Err(restate.IngressError.Terminal { code: 418u16, message: "I'm a teapot" }))?
     let declined = try restate.Ingress.call(Suite.Request.declines())
     expect(declined is .Err(restate.IngressError.Terminal { metadata, .. }) && metadata.len() > 0, "metadata is missing")?
     expect((try restate.Ingress.call(Tuned.Request.hidden())) is .Err(restate.IngressError.Refused { code: 400u16, .. }), "a private handler")?
@@ -76,6 +86,12 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
     }
     let wrong = restate.Request.from_bytes<i64>(restate.Target.object("Store", k, "key_is"), [])
     expect((try restate.Ingress.call(wrong)) is .Err(restate.IngressError.BadReply { .. }), "a reply of another type")?
+
+    // Scoped per-call timeout without replacing the ingress layer.
+    provide { restate.Ingress.WithTimeout(std.time.millis(500)) } {
+        let got = try restate.Ingress.call(Suite.Request.nap(5000))
+        expect(got is .Err(restate.IngressError.Unreachable { maybe_sent: true, .. }), "scoped timeout: ${got}")?
+    }
 }
 
 priv fn wait_for_value(key: str) -> str needs { restate.Ingress, std.sys.Clock } fails { restate.IngressError, Unexpected } {

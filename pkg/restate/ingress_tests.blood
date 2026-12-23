@@ -1,22 +1,36 @@
 namespace restate
 
-/// Answers every request with `status` and `body`, and records it as `path|headers|body`. A `source` says
-/// whose failure it is, in the header that Restate uses.
-layer Ingress.Fake(status: u16, move source: str, move body: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Ingress {
-    fn post(path: str, headers: [Header], sent: [u8]) -> IngressResponse fails { IngressError } {
-        let names = ""
-        for h in headers { names.push("${h.name}=${h.value};") }
-        let line = "${path}|${names}|${std.text.from_utf8_lossy(sent)}"
-        seen.with_mutex { mut all => all.push(line.clone()) }
-        let marked: Vec<Header> = if source.is_empty() { [] } else { [Header { name: "x-restate-error-source", value: source.clone() }] }
-        IngressResponse { status, headers: marked, body: std.bytes.of_str(body) }
+/// Builds a `StubReply.Ok` with an optional `x-restate-error-source` header.
+priv fn stub_reply(source: str, status: u16, body: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    if !source.is_empty() { let _ = try headers.set("x-restate-error-source", source) }
+    .Ok { status, headers, body: std.bytes.of_str(body) }
+}
+
+priv fn body_text(body: http.ClientBody) -> str {
+    match body {
+        .Empty => "",
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
     }
 }
 
+priv fn request_line(req: http.ClientRequest) -> str {
+    let path = req.url["https://example.com".len()..]
+    let names = ""
+    for h in req.headers.entries() {
+        let lower = std.text.ascii_lower_str(h.name)
+        if lower != "content-type" { names.push("${lower}=${std.text.from_utf8_lossy(h.value)};") }
+    }
+    "${path}|${names}|${body_text(req.body)}"
+}
+
 test "requests become paths, headers and bodies" {
-    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move seen)
-    provide { Ingress.Fake(200u16, "", "{\"invocationId\":\"inv_1\",\"status\":\"PreviouslyAccepted\"}", seen) } {
+    let config = http.ClientStubConfig {
+        default_reply: .Some(stub_reply("", 200u16, "{\"invocationId\":\"inv_1\",\"status\":\"PreviouslyAccepted\"}")),
+    }
+    let got: Vec<str> = provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com")) } {
         let add = Cart.Request.add("a/b ?é", "pen").with_idempotency_key("once").with_header("x-test", "yes")
         let sent = Ingress.send_after(add, std.time.millis(1500))?
         assert sent.id == "inv_1" && !sent.is_new
@@ -24,17 +38,19 @@ test "requests become paths, headers and bodies" {
         let _ = Ingress.send(Request.unit<i64>(Target.service("Mail", "deliver"), 1))?
         Ingress.call(Order.Request.run("k"))?
         Ingress.resolve_awakeable("sign_1", "yes")?
+        Ingress.reject_awakeable("sign_2", "no")?
         // Too short a delay is none, and a key can't climb out of its path.
         let _ = Ingress.send_after(Cart.Request.count(".."), std.time.Duration { ns: 999_999 })?
         let _ = Ingress.send(Cart.Request.count(".").with_header("Idempotency-Key", "a").with_idempotency_key("b"))?
+        [request_line(r) for r in http.ClientStubCtrl.requests()]
     }
-    let got = seen.with_mutex { mut all => all.clone() }
     assert got == [
         "/restate/send/store.Cart/a%2Fb%20%3F%C3%A9/add?delay=1500ms|x-test=yes;idempotency-key=once;|\"pen\"",
         "/restate/scope/t%2F1/send/store.Cart/k/itemCount|x-restate-limit-key=gold;|",
         "/restate/send/Mail/deliver||1",
         "/restate/call/Order/k/run||",
         "/restate/awakeables/sign_1/resolve||\"yes\"",
+        "/restate/awakeables/sign_2/reject||no",
         "/restate/send/store.Cart/%2E%2E/itemCount||",
         "/restate/send/store.Cart/%2E/itemCount|idempotency-key=b;|",
     ]
@@ -51,9 +67,8 @@ test "targets name invocations that already started" {
 fn answers(status: u16, body: str) -> (Result<u64, IngressError>, Result<Option<u64>, IngressError>) { answers_from("", status, body) }
 
 fn answers_from(source: str, status: u16, body: str) -> (Result<u64, IngressError>, Result<Option<u64>, IngressError>) {
-    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move seen)
-    provide { Ingress.Fake(status, source.clone(), body.clone(), seen) } {
+    let config = http.ClientStubConfig { default_reply: .Some(stub_reply(source, status, body)) }
+    provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com")) } {
         (try Ingress.call(Cart.Request.count("k")), try Ingress.peek_output<u64>("inv_1"))
     }
 }
@@ -73,7 +88,7 @@ test "a handler may fail with any code" {
     // The status follows the code where HTTP allows that, even when it means success.
     let failed = "{\"code\":200,\"message\":\"odd\",\"source\":\"invocation\"}"
     let (called, peeked) = answers_from("invocation", 200u16, failed)
-    assert called == .Err(IngressError.Terminal { code: 200u16, message: "odd", metadata: [] })
+    assert called == .Err(IngressError.Terminal { code: 200u16, message: "odd" })
     assert peeked is .Err(IngressError.Terminal { code: 200u16, .. })
     assert answers_from("invocation", 500u16, "{\"code\":42,\"message\":\"odd\",\"source\":\"invocation\"}").0 is .Err(IngressError.Terminal { code: 42u16, .. })
     // Without the header, a successful answer that looks like a failure is still an answer.
@@ -81,13 +96,55 @@ test "a handler may fail with any code" {
 }
 
 test "an acknowledgement has to say whether the invocation is new" {
-    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
-    defer std.sync.Shared.release_mutex(move seen)
     for (status, good) in [("\"Accepted\"", true), ("\"PreviouslyAccepted\"", true), ("\"Lost\"", false), ("null", false)] {
-        provide { Ingress.Fake(200u16, "", "{\"invocationId\":\"inv_1\",\"status\":${status}}", seen) } {
+        let config = http.ClientStubConfig { default_reply: .Some(stub_reply("", 200u16, "{\"invocationId\":\"inv_1\",\"status\":${status}}")) }
+        provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com")) } {
             let got = try Ingress.send(Cart.Request.count("k"))
             assert if good { got is .Ok(_) } else { got is .Err(IngressError.BadReply { .. }) }
         }
+    }
+}
+
+test "status reports the invocation's lifecycle" {
+    let cases: Vec<(u16, str, Result<InvocationStatus, IngressError>)> = [
+        (200u16, "{\"stage\":\"created\"}", .Ok(.Created)),
+        (200u16, "{\"stage\":\"started\"}", .Ok(.Started)),
+        (200u16, "{\"stage\":\"completed\"}", .Ok(.Succeeded)),
+        (200u16, "{\"stage\":\"completed\",\"error\":null}", .Ok(.Succeeded)),
+        (200u16, "{\"stage\":\"completed\",\"error\":{\"code\":418,\"message\":\"teapot\",\"metadata\":{\"by\":\"ann\"}}}", .Ok(.Failed { code: 418u16, message: "teapot", metadata: [("by", "ann")] })),
+        (404u16, "{\"code\":404,\"message\":\"invocation not found\",\"source\":\"ingress\"}", .Err(.Refused { code: 404u16, message: "invocation not found" })),
+    ]
+    for (code, body, want) in cases {
+        let config = http.ClientStubConfig { default_reply: .Some(stub_reply("", code, body)) }
+        provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com")) } {
+            assert (try Ingress.status("inv_1")) == want
+            assert (try Ingress.status_target(Order.Target.run("k"))) == want
+        }
+    }
+    for bad in ["{\"stage\":\"unknown\"}", "{\"stage\":\"completed\",\"error\":{}}", "not json"] {
+        let config = http.ClientStubConfig { default_reply: .Some(stub_reply("", 200u16, bad)) }
+        provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com")) } {
+            assert (try Ingress.status("inv_1")) is .Err(IngressError.BadReply { .. })
+        }
+    }
+}
+
+test "unit attach and peek_output avoid Option<bool>" {
+    let ready = http.ClientStubConfig { default_reply: .Some(stub_reply("", 200u16, "")) }
+    provide { http.Client.Stub(move ready), Ingress.Over(IngressOptions.url("https://example.com")) } {
+        Ingress.attach_unit("inv_1")?
+        Ingress.attach_target_unit(Order.Target.run("k"))?
+        assert Ingress.peek_output_unit("inv_1")?
+        assert Ingress.peek_output_target_unit(Order.Target.run("k"))?
+    }
+    let pending = http.ClientStubConfig { default_reply: .Some(stub_reply("ingress", 470u16, "{\"code\":470,\"message\":\"not ready\",\"source\":\"ingress\"}")) }
+    provide { http.Client.Stub(move pending), Ingress.Over(IngressOptions.url("https://example.com")) } {
+        assert !(Ingress.peek_output_unit("inv_1")?)
+        assert !(Ingress.peek_output_target_unit(Order.Target.run("k"))?)
+    }
+    let failed = http.ClientStubConfig { default_reply: .Some(stub_reply("invocation", 470u16, "{\"code\":470,\"message\":\"mine\",\"source\":\"invocation\"}")) }
+    provide { http.Client.Stub(move failed), Ingress.Over(IngressOptions.url("https://example.com")) } {
+        assert (try Ingress.peek_output_unit("inv_1")) is .Err(IngressError.Terminal { code: 470u16, .. })
     }
 }
 
@@ -95,7 +152,8 @@ test "only failures before the request count as not sent" {
     let cases: Vec<(http.RequestError, bool)> = [
         (.Connect { detail: "" }, false),
         (.Dns { host: "h", detail: "" }, false),
-        (.Tls { kind: .UnknownCa, detail: "" }, false),
+        // `Ingress.Over` allows redirect middleware, which does not demote hop>=1 TLS errors.
+        (.Tls { kind: .UnknownCa, detail: "" }, true),
         (.Tls { kind: .Closed, detail: "" }, true),
         (.Tls { kind: .Protocol, detail: "" }, true),
         (.BadRedirect { detail: "" }, true),
@@ -113,6 +171,63 @@ test "only failures before the request count as not sent" {
             assert got is .Err(IngressError.Unreachable { maybe_sent, .. }) && maybe_sent == sent
         }
     }
+    // Without redirects (`Ingress.Live`), pre-handshake TLS certificate failures are known not sent.
+    assert !maybe_sent(.Tls { kind: .UnknownCa, detail: "" }, false)
+    assert !maybe_sent(.Tls { kind: .Expired, detail: "" }, false)
+}
+
+/// A custom `http.Client` wrapper that simulates failing after following a redirect to another URL.
+layer RedirectFailingClient(move kind: http.RequestError): http.Client needs { http.Client } {
+    fn open(_req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        fail http.ClientError.Request { method: http.Method.Post, url: "https://redirected.example.com/other", kind: kind.clone() }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "a post-redirect failure on another URL is always maybe_sent" {
+    let cases: Vec<http.RequestError> = [
+        .Connect { detail: "" },
+        .Dns { host: "redirected.example.com", detail: "" },
+        .Timeout { phase: .Connect },
+        .Tls { kind: .UnknownCa, detail: "" },
+        .Tls { kind: .Disabled, detail: "" },
+        .InvalidUrl { detail: "" },
+        .Insecure,
+    ]
+    for kind in cases {
+        provide { http.Client.Stub(http.ClientStubConfig {}), RedirectFailingClient(kind.clone()), Ingress.Over(IngressOptions.url("https://example.com")) } {
+            let got = try Ingress.call(Cart.Request.count("k"))
+            assert got is .Err(IngressError.Unreachable { maybe_sent: true, .. })
+        }
+    }
+}
+
+test "non-ASCII headers and keys are rejected before sending" {
+    let requests = [
+        Cart.Request.count("k").with_idempotency_key("café"),
+        Cart.Request.count("k").with_limit_key("göld"),
+        Cart.Request.count("k").with_header("x-test", "é"),
+    ]
+    for req in requests {
+        let config = http.ClientStubConfig { default_reply: .Some(stub_reply("", 200u16, "3")) }
+        provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com")) } {
+            assert (try Ingress.call(req)) is .Err(IngressError.Invalid { message }) && !message.contains("café") && !message.contains("göld")
+            assert http.ClientStubCtrl.requests().len() == 0
+        }
+    }
+    let config = http.ClientStubConfig { default_reply: .Some(stub_reply("", 200u16, "3")) }
+    provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url("https://example.com").with_header("x-opt", "é")) } {
+        assert (try Ingress.call(Cart.Request.count("k"))) is .Err(IngressError.Invalid { .. })
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
 }
 
 /// What a call to `url` through the program's own client gives if that fails with `kind`.
@@ -122,14 +237,38 @@ fn fails_with(url: str, kind: http.RequestError) -> Result<u64, IngressError> {
 }
 
 test "a request that can't be sent is invalid" {
-    for url in ["", "localhost:8080", "ftp://example.com", "http://example.com:99999", "https://ann:s3cret@example.com"] {
+    for url in ["", "localhost:8080", "ftp://example.com", "http://example.com:99999", "https://ann:s3cret@example.com", "https://example.com?q=1", "https://example.com#frag"] {
         // Checked before the client gets it, whose own errors could also be about a redirect.
         assert fails_with(url, .Cancelled) is .Err(IngressError.Invalid { message }) && !message.contains("s3cret")
     }
     assert fails_with("http://example.com", .Insecure) is .Err(IngressError.Invalid { .. })
+    assert fails_with("https://example.com", .Tls { kind: .Disabled, detail: "" }) is .Err(IngressError.Invalid { .. })
     assert fails_with("https://example.com", .InvalidHeader { err: .EmptyBearerToken }) is .Err(IngressError.Invalid { .. })
     // Without redirects, the client can only mean the request.
     assert is_invalid(.InvalidUrl { detail: "" }, false, false) && is_invalid(.Insecure, false, false)
+}
+
+test "IngressError.is_retryable classifies safe retries" {
+    let cases: Vec<(IngressError, bool, bool)> = [
+        (.Terminal { code: 503u16, message: "x" }, false, false),
+        (.Invalid { message: "x" }, false, false),
+        (.BadReply { message: "x" }, false, false),
+        (.Refused { code: 400u16, message: "x" }, false, false),
+        (.Refused { code: 404u16, message: "x" }, false, false),
+        (.Refused { code: 429u16, message: "x" }, true, true),
+        (.Refused { code: 408u16, message: "x" }, false, true),
+        (.Refused { code: 500u16, message: "x" }, false, true),
+        (.Refused { code: 501u16, message: "x" }, false, false),
+        (.Refused { code: 502u16, message: "x" }, false, true),
+        (.Refused { code: 503u16, message: "x" }, false, true),
+        (.Refused { code: 504u16, message: "x" }, false, true),
+        (.Unreachable { message: "x", maybe_sent: false }, true, true),
+        (.Unreachable { message: "x", maybe_sent: true }, false, true),
+    ]
+    for (err, plain, idempotent) in cases {
+        assert err.is_retryable(false) == plain
+        assert err.is_retryable(true) == idempotent
+    }
 }
 
 test "errors don't repeat a password from the URL" {
@@ -173,9 +312,10 @@ test "repeated headers all arrive, and a request's own replace the options'" {
     let add = Request.json<str, u64>(Target.object("Cart", "k", "add"), "pen")
     assert sent_headers(plain, add, "content-type")? == ["application/json"]
     assert sent_headers(plain, add.clone().with_header("Content-Type", "text/plain"), "content-type")? == ["text/plain"]
-    // Of the ways to authenticate, the last one counts.
+    // Of the ways to authenticate, the last one counts — even if an earlier bearer was invalid.
     assert sent_headers(plain.clone().with_header("Authorization", "x").with_bearer("a").with_bearer("b"), count, "authorization")? == ["Bearer b"]
     assert sent_headers(plain.clone().with_bearer("a").with_header("authorization", "x"), count, "authorization")? == ["x"]
+    assert sent_headers(plain.clone().with_bearer("").with_header("authorization", "x"), count, "authorization")? == ["x"]
     for token in ["", "a b", "a\n"] {
         assert (try sent_headers(plain.clone().with_bearer(token), count, "authorization")) is .Err(IngressError.Invalid { .. })
     }
@@ -190,6 +330,64 @@ test "the ingress's URL may end in a slash" {
     assert IngressOptions.url("http://localhost:8080/").url == "http://localhost:8080"
 }
 
+test "WithTimeout overrides the request timeout without replacing the client" {
+    let config = http.ClientStubConfig { default_reply: .Some(stub_reply("", 200u16, "3")) }
+    let seen: Vec<u64> = provide {
+        http.Client.Stub(move config),
+        Ingress.Over(IngressOptions.url("https://example.com").with_timeout(std.time.seconds(30))),
+    } {
+        let _ = Ingress.call(Cart.Request.count("k"))?
+        provide { Ingress.WithTimeout(std.time.seconds(5)) } {
+            let _ = Ingress.call(Cart.Request.count("k"))?
+            provide { Ingress.WithTimeout(std.time.millis(250)) } {
+                let _ = Ingress.call(Cart.Request.count("k"))?
+            }
+        }
+        let _ = Ingress.call(Cart.Request.count("k"))?
+        [r.timeout.total_ms for r in http.ClientStubCtrl.requests()]
+    }
+    assert seen == [30_000, 5_000, 250, 30_000]
+}
+
+layer Ingress.SemanticMock(seen_timeouts: std.sync.Shared<std.sync.Mutex<Vec<Option<std.time.Duration>>>>): Ingress {
+    fn perform(op: IngressOp, timeout: Option<std.time.Duration>) -> IngressOutcome fails { IngressError } {
+        seen_timeouts.with_mutex { mut all => all.push(timeout) }
+        match op {
+            .Call { target, .. } if target.service == "store.Cart" && target.handler == "itemCount" =>
+                .Output { bytes: std.bytes.of_str("9") },
+            .Send { target, .. } if target.service == "store.Cart" =>
+                .Accepted { id: "inv_mock", is_new: true },
+            .Attach { invocation: .Id { id } } if id == "inv_mock" =>
+                .Output { bytes: std.bytes.of_str("9") },
+            .Peek { invocation: .Id { id } } if id == "inv_mock" =>
+                .Peeked { bytes: .Some(std.bytes.of_str("9")) },
+            .Status { invocation: .Id { id } } if id == "inv_mock" =>
+                .Status { status: .Succeeded },
+            .ResolveAwakeable { .. } | .RejectAwakeable { .. } => .Done,
+            _ => fail .Terminal { code: 404u16, message: "unmatched mock op" },
+        }
+    }
+}
+
+test "a test can mock Ingress directly without HTTP" {
+    let seen = std.sync.Shared.new_mutex<Vec<Option<std.time.Duration>>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { Ingress.SemanticMock(seen) } {
+        assert Ingress.call(Cart.Request.count("ann"))? == 9
+        let sent = Ingress.send(Cart.Request.count("ann"))?
+        assert sent.id == "inv_mock" && sent.is_new
+        assert Ingress.peek(sent)? == .Some(9)
+        assert Ingress.wait(sent)? == 9
+        assert Ingress.status(sent.id)? == .Succeeded
+        provide { Ingress.WithTimeout(std.time.seconds(2)) } {
+            Ingress.resolve_awakeable("prom_1", "ok")?
+        }
+        assert (try Ingress.call(Order.Request.run("k"))) is .Err(IngressError.Terminal { code: 404u16, message: "unmatched mock op", .. })
+    }
+    let timeouts = seen.with_mutex { mut all => all.clone() }
+    assert timeouts.len() == 7 && timeouts[0] == .None && timeouts[5] == .Some(std.time.seconds(2))
+}
+
 test "any http.Client will do" {
     let config = http.ClientStubConfig {
         routes: [http.StubRoute.text(http.Method.Post, http.StubMatch.Url { url: "https://example.com/base/restate/call/store.Cart/k/itemCount" }, 200u16, "3")]
@@ -200,4 +398,9 @@ test "any http.Client will do" {
     provide { http.Client.Stub(http.ClientStubConfig {}), Ingress.Over(IngressOptions.url("https://example.com").with_header("bad name", "x")) } {
         assert (try Ingress.call(Cart.Request.count("k"))) is .Err(IngressError.Invalid { .. })
     }
+}
+
+test "reactor_config permits local and private Restate servers" {
+    let cfg = Ingress.reactor_config()
+    assert cfg == http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
 }

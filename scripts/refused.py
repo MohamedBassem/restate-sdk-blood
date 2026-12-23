@@ -92,7 +92,13 @@ SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     restate.Ingress.call(Probe.Request.ping())?
     let sent = restate.Ingress.send(Probe.Request.double(n))?
     let _: Option<i64> = restate.Ingress.peek(sent)?
-    let _: i64 = restate.Ingress.wait(sent)?""", None),
+    let _: i64 = restate.Ingress.wait(sent)?
+    restate.Ingress.attach_unit(sent.id)?
+    let _: bool = restate.Ingress.peek_output_unit(sent.id)?
+    let _: restate.InvocationStatus = restate.Ingress.status(sent.id)?
+    provide { restate.Ingress.WithTimeout(std.time.seconds(1)) } {
+        let _: i64 = restate.Ingress.call(Probe.Request.double(1))?
+    }""", None),
     (OUTSIDE % "let n: str = restate.Ingress.call(Probe.Request.double(1))?", "type_mismatch"),
     (OUTSIDE % "let s = restate.Ingress.send(Probe.Request.double(1))?; let n: str = restate.Ingress.wait(s)?", "type_mismatch"),
     (service("Service", ("a", "Context")), None),

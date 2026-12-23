@@ -253,7 +253,7 @@ fn main() -> u8 {
 | --- | --- |
 | Calls | `call`, `send`, `send_after` |
 | What `send` started | `wait`, `peek` |
-| Other running invocations | `attach`, `attach_target`, `peek_output`, `peek_output_target` |
+| Other running invocations | `attach`, `attach_unit`, `attach_target`, `attach_target_unit`, `peek_output`, `peek_output_unit`, `peek_output_target`, `peek_output_target_unit`, `status`, `status_target` |
 | Awakeables | `resolve_awakeable`, `reject_awakeable` |
 
 `send` returns once Restate has stored the request. Its result has the invocation's `id`, and `is_new`, which is false when an earlier request with the same idempotency or workflow key started it.
@@ -264,9 +264,21 @@ let so_far = restate.Ingress.peek(signup)?    // .None while it runs
 let verified = restate.Ingress.wait(signup)?
 ```
 
-A failure is a `restate.IngressError`: `Terminal` when the handler failed, `Refused` when Restate did, `Invalid` when the request couldn't be sent as it is, such as with a bad header or URL, `Unreachable` when no answer came, and `BadReply` when the answer has another type. Nothing is retried for you. If `Unreachable` has `maybe_sent`, or `Refused` has a 5xx code, the handler may have started. Repeat such a request only if it has an idempotency key or runs a workflow.
+A failure is a `restate.IngressError`: `Terminal` when the handler failed, `Refused` when Restate did, `Invalid` when the request couldn't be sent as it is (such as a bad header, URL, or target), `Unreachable` when no answer came, and `BadReply` when the answer has another type or exceeds `max_reply`. Nothing is retried for you. Use `err.is_retryable(idempotent)` to check whether repeating a request is safe and worth trying, passing `true` only when the request has an idempotency key, runs a workflow, or only reads.
 
-`IngressOptions` also has `with_bearer(token)`, `with_header`, `with_timeout` and `with_max_reply`. An answer over 64 MiB is a `BadReply` unless you raise that last one. `Ingress.Live` opens a connection for each request. To reuse connections, provide an `http.Client` from Blood's `http` package along with `Ingress.Over`, which takes the same options. In your own tests, provide a layer of your own for `restate.Ingress`.
+`IngressOptions` also has `with_bearer(token)`, `with_header`, `with_timeout` and `with_max_reply`. An answer over 64 MiB is a `BadReply` unless you raise that last one. To override the timeout for a single call or block without replacing the client or its connection pool, wrap it in `provide { restate.Ingress.WithTimeout(std.time.seconds(5)) } { ... }`.
+
+`Ingress.Live` opens a connection for each request and needs no task pool. For connection reuse in a web server, provide Blood's pooled `http.Client.Reactor` configured with `restate.Ingress.reactor_config()` alongside `Ingress.Over`:
+
+```blood
+provide {
+    std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+    http.Client.Reactor(restate.Ingress.reactor_config()),
+    restate.Ingress.Over(restate.IngressOptions.url("http://localhost:8080")),
+} { ... }
+```
+
+If the same program also calls third-party APIs through `http.Client`, nest `provide { http.Client.Live } { ... }` inside so external requests stay fail-closed while `Ingress.Over` keeps its own pooled reactor. In your own tests, provide a layer for `restate.Ingress` implementing `perform(op: restate.IngressOp, timeout: Option<std.time.Duration>)` directly in terms of targets and payloads without speaking HTTP.
 
 Inside a handler, call others through the context instead. Requests through the ingress aren't journaled, so a replay repeats them.
 
