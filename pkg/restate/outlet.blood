@@ -12,7 +12,6 @@ enum Inbound {
 struct Outbound { stream: u32, body: OutboundBody }
 
 enum OutboundBody {
-    Head { status: u16, headers: Vec<Header> },
     Data { bytes: Vec<u8> },
     /// The attempt took in `n` more bytes of its request, so the peer may send as many again.
     Took { n: u64 },

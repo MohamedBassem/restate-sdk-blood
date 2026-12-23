@@ -37,6 +37,12 @@ pub struct Handle {
     scratch: Vec<u8>,
 }
 
+/// A connection's thread opens a VM, and hands it to the one that runs the handler.
+const _: fn() = || {
+    fn moves_between_threads<T: Send>() {}
+    moves_between_threads::<Handle>();
+};
+
 enum Failure {
     Vm(Error),
     Argument,

@@ -340,15 +340,44 @@ def case_concurrency():
 
 
 def case_crowd():
-    """More handlers wait at once than there are threads, and Restate suspends none of them."""
+    """More handlers wait at once than there are threads. Restate suspends none of them, so the endpoint has to."""
+    query = {"query": "SELECT count(*) AS n FROM sys_invocation WHERE target_handler_name = 'doze' AND status = 'suspended'"}
+    def suspended():
+        status, got = http(ADMIN, "query", query, headers={"accept": "application/json"})
+        # A server that has just started can't look into every partition yet.
+        return got["rows"][0]["n"] if status == 200 else 0
     with ThreadPoolExecutor(600) as pool:
-        dozes = [pool.submit(ok, "Suite/doze", 3000, timeout=60) for _ in range(600)]
-        time.sleep(1.5)
+        dozes = [pool.submit(ok, "Suite/doze", 12_000, timeout=60) for _ in range(600)]
+        eventually(lambda: suspended() >= 300, 10)
         start = time.time()
         eq(ok("Suite/renamedHandler"), "ok")
-        assert time.time() - start < 5, "a new call had to wait for the sleepers"
+        assert time.time() - start < 2, "a new call had to wait for the sleepers"
+        assert not any(d.done() for d in dozes), "the sleepers were done already"
         assert all(d.result(60) == "rested" for d in dozes)
-    assert time.time() - start < 20, "the sleepers held each other up"
+
+
+def case_unfinished_requests():
+    """Requests that never arrive in full take no threads from the others."""
+    frame = lambda kind, flags, stream, body: len(body).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + body
+    text = lambda s: bytes([len(s)]) + s.encode()
+    # `:method: POST` and `:scheme: http` from HPACK's static table, then literals.
+    head = b"\x83\x86" + b"".join(b"\0" + text(k) + text(v) for k, v in {
+        ":path": "/invoke/Suite/renamedHandler", ":authority": "localhost", "content-type": "application/vnd.restate.invocation.v5"}.items())
+    peers = [socket.create_connection(("127.0.0.1", SDK)) for _ in range(3)]
+    try:
+        for p in peers:
+            p.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b""))
+            p.sendall(b"".join(frame(1, 4, 1 + 2 * i, head) for i in range(200)))
+        time.sleep(1)
+        start = time.time()
+        eq(ok("Suite/renamedHandler", timeout=10), "ok")
+        # A new connection gets a thread too.
+        curl = ["curl", "-s", "-m", "5", "--http2-prior-knowledge", f"http://127.0.0.1:{SDK}/health"]
+        eq(subprocess.run(curl, capture_output=True, text=True).stdout, "ok")
+        assert time.time() - start < 5, "a new call had to wait for the unfinished ones"
+    finally:
+        for p in peers:
+            p.close()
 
 
 def case_identity():
@@ -454,11 +483,12 @@ def main():
             eventually(lambda: http(ADMIN, "health", method="GET")[0] == 200)
             status, got = http(ADMIN, "deployments", {"uri": f"http://127.0.0.1:{SDK}"})
             assert status == 201, got
+            alone = ("concurrency", "crowd", "unfinished_requests")
             with ThreadPoolExecutor(8) as pool:
-                list(pool.map(lambda c: run(*c), [c for c in cases.items() if c[0] not in ("concurrency", "crowd")]))
-            for alone in ("concurrency", "crowd"):
-                if alone in cases:
-                    run(alone, cases[alone])
+                list(pool.map(lambda c: run(*c), [c for c in cases.items() if c[0] not in alone]))
+            for name in alone:
+                if name in cases:
+                    run(name, cases[name])
             if not ONLY:
                 run("restart after SIGTERM", lambda: restart_case(signal.SIGTERM))
                 run("restart after SIGKILL", lambda: restart_case(signal.SIGKILL))

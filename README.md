@@ -284,7 +284,7 @@ CI runs these tests on Linux x86-64. It also builds both examples twice, first w
 
 `core/` compiles to a static library. It keeps each invocation's state machine behind a `u64` handle and does no I/O.
 
-In `pkg/restate`, `crew.blood` shares the process's threads out. `server.blood` gives each connection one, which owns the socket. Each running attempt gets another, and talks to its connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its thread until Restate answers, or until either side suspends the attempt, so handlers read as straight-line code.
+In `pkg/restate`, `crew.blood` shares the process's threads out. `server.blood` gives each connection one, which owns the socket. It also takes requests in, so an attempt gets a thread only once it can run. The attempt then talks to its connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. A call that has to wait blocks its thread until Restate answers, or until either side suspends the attempt, so handlers read as straight-line code.
 
 After changing the public methods of `Context` in `context.blood`, run `python3 scripts/forward.py` to regenerate `forward.blood`. The generated methods delegate to the same context and keep state and promise access specific to each handler kind.
 
