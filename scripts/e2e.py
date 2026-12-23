@@ -181,6 +181,7 @@ def case_calls():
     eq(ok("Suite/race"), 1)
     eq(ok("Suite/call_unit", key()), 0)
     eq(ok("Suite/idempotent", key()), 10)
+    eq(ok("Suite/dynamic", key()), "stored")
 
 
 def case_looks_twice():

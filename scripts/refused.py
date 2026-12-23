@@ -71,11 +71,14 @@ CLIENTS = PROBE + "".join(client(context, """
     ctx.invoke(Probe.Request.ping())?
     let sent: restate.Invocation = ctx.send(Probe.Request.ping())?
     let _ = ctx.id_of(sent)?
+    let later: restate.Invocation = ctx.send_after(Probe.Request.ping(), std.time.seconds(1))?
+    let _ = ctx.id_of(later)?
 """) for context in ["Context", *OFFERS])
 
 
 SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (CLIENTS, None),
+    (PROBE + client("SharedObjectContext", "let _ = ctx.send_after(Probe.Target.ping(), std.time.seconds(1))?"), "type_mismatch"),
     (PROBE + client("Context", 'let _ = Probe.Request.double("wrong")'), "type_mismatch"),
     (PROBE + client("WorkflowContext", "let n: str = ctx.invoke(Probe.Request.double(1))?"), "type_mismatch"),
     (PROBE + client("ObjectContext", "ctx.base.sleep(std.time.millis(1))?"), "sealed_field_write"),

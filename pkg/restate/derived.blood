@@ -54,22 +54,4 @@ pub fn restate.derived.output<T: std.Json>(value: T) -> Vec<u8> {
 
 pub fn restate.derived.empty() -> Vec<u8> { [] }
 
-pub fn restate.derived.service_target(service: str, handler: str) -> Target { Target.service(service, handler) }
-
 pub fn restate.derived.run_target(service: str, key: str, handler: str) -> Target { Target { handler: handler.clone(), ..Target.workflow(service, key) } }
-
-pub fn restate.derived.object_target(service: str, key: str, handler: str) -> Target { Target.object(service, key, handler) }
-
-pub fn restate.derived.call<O: std.Json>(mut ctx: Context, target: Target, input: [u8]) -> O needs { Runtime } fails { Error } {
-    let Call { response, .. } = ctx.start_call_raw<O>(target, input)?
-    ctx.wait<O>(move response)?
-}
-
-pub fn restate.derived.call_unit(mut ctx: Context, target: Target, input: [u8]) needs { Runtime } fails { Error } {
-    let Call { response, .. } = ctx.start_call_raw<()>(target, input)?
-    ctx.wait_unit(move response)?
-}
-
-pub fn restate.derived.send(mut ctx: Context, target: Target, input: [u8]) -> Invocation needs { Runtime } fails { Error } {
-    ctx.send_raw(target, input, std.time.Duration { ns: 0 })?
-}

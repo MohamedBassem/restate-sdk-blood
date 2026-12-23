@@ -373,12 +373,22 @@ pub struct Request<O, D = JsonReply<O>> {
     priv decoder: D,
 }
 
-/// Builds a JSON request from an encoded payload. Usually called by the derive.
+/// Builds a request for a dynamically chosen handler with JSON input and output.
+pub fn Request.json<I: std.Json, O: std.Json>(target: Target, input: I) -> Request<O> {
+    Request.from_bytes<O>(target.clone(), std.bytes.of_str(std.json.encode<I>(input)))
+}
+
+/// Builds a request for a dynamically chosen handler with JSON input and no output.
+pub fn Request.unit<I: std.Json>(target: Target, input: I) -> Request<(), UnitReply> {
+    Request.unit_from_bytes(target.clone(), std.bytes.of_str(std.json.encode<I>(input)))
+}
+
+/// Takes an encoded payload, or `[]` for no input. The handler returns JSON.
 pub fn Request.from_bytes<O: std.Json>(move target: Target, move input: Vec<u8>) -> Request<O> {
     Request { target, input, decoder: JsonReply {} }
 }
 
-/// Builds a request for a handler with no output.
+/// Takes an encoded payload, or `[]` for no input. The handler returns nothing.
 pub fn Request.unit_from_bytes(move target: Target, move input: Vec<u8>) -> Request<(), UnitReply> {
     Request { target, input, decoder: UnitReply {} }
 }
@@ -428,58 +438,31 @@ pub fn Context.invoke<O, D: ReplyDecoder<O>>(mut ctx: Context, request: Request<
     decode_with<O, D>(request.decoder, ctx.consume(call.response.handle)?)?
 }
 
-/// Starts a typed request. Wait on its response later with [[Context.wait]] or [[Context.wait_unit]].
-pub fn Context.start<O, D>(mut ctx: Context, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } {
-    ctx.start_call_raw<O>(request.target, request.input)?
-}
-
-/// Sends a typed request without waiting for its response.
-pub fn Context.send<O, D>(mut ctx: Context, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } {
-    ctx.send_raw(request.target, request.input, std.time.Duration { ns: 0 })?
-}
-
 /// A request in flight, whose callee has an invocation id of its own.
 pub struct Call<O> {
     id: u32,
     pub response: Future<O>,
 }
 
-/// Calls a handler with encoded input. Generated clients and [[Context.call]] build on it.
-pub fn Context.start_call_raw<O>(mut ctx: Context, target: Target, input: [u8]) -> Call<O> needs { Runtime } fails { Error } {
+/// Starts a typed request. Wait on its response later with [[Context.wait]] or [[Context.wait_unit]].
+pub fn Context.start<O, D>(mut ctx: Context, request: Request<O, D>) -> Call<O> needs { Runtime } fails { Error } {
     let id: u32 = 0
     let result: u32 = 0
-    ok(Runtime.call(ctx.vm.raw, target.encode(), input, mut id, mut result))?
+    ok(Runtime.call(ctx.vm.raw, request.target.encode(), request.input, mut id, mut result))?
     Call { id, response: future<O>(result) }
 }
 
-/// Starts a request without waiting for its response.
-pub fn Context.start_call<I: std.Json, O>(mut ctx: Context, target: Target, input: I) -> Call<O> needs { Runtime } fails { Error } {
-    ctx.start_call_raw<O>(target, std.json.encode<I>(input))?
+/// Sends a typed request without waiting for its response.
+pub fn Context.send<O, D>(mut ctx: Context, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } {
+    ctx.send_after(request, std.time.Duration { ns: 0 })?
 }
 
-/// Calls a handler and waits for its response.
-pub fn Context.call<I: std.Json, O: std.Json>(mut ctx: Context, target: Target, input: I) -> O needs { Runtime } fails { Error } {
-    let c = ctx.start_call<I, O>(target, input)?
-    let Call { response, .. } = move c
-    ctx.wait<O>(move response)?
-}
-
-/// Sends a one-way message with encoded input, delivered after `delay`.
-pub fn Context.send_raw(mut ctx: Context, target: Target, input: [u8], delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
+/// Sends a one-way request for delivery after `delay`. A nonpositive delay sends immediately.
+pub fn Context.send_after<O, D>(mut ctx: Context, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
     let at: u64 = if delay.ns > 0 { Runtime.wall_ms() + (delay.ns / 1_000_000).to_u64() } else { 0 }
     let id: u32 = 0
-    ok(Runtime.send(ctx.vm.raw, target.encode(), input, at, mut id))?
+    ok(Runtime.send(ctx.vm.raw, request.target.encode(), request.input, at, mut id))?
     Invocation { id }
-}
-
-/// Sends a one-way message: the callee runs on its own and nobody waits for it.
-pub fn Context.send_target<I: std.Json>(mut ctx: Context, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } {
-    ctx.send_raw(target, std.json.encode<I>(input), std.time.Duration { ns: 0 })?
-}
-
-/// [[Context.send_target]], delivered after `delay`.
-pub fn Context.send_after<I: std.Json>(mut ctx: Context, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
-    ctx.send_raw(target, std.json.encode<I>(input), delay)?
 }
 
 /// Another invocation this one started.

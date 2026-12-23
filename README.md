@@ -87,19 +87,33 @@ The derive generates `T.Bind` to register the service and `T.Request.op(...)` to
 let count = ctx.invoke(Counter.Request.add("ann", 1))?
 let call = ctx.start(Counter.Request.get("bob"))?
 let sent = ctx.send(Counter.Request.add("carol", 1))?
+let later = ctx.send_after(Counter.Request.add("dave", 1), std.time.seconds(60))?
 let response = call.response
 let bob = ctx.wait(move response)?
 ```
 
 - `invoke` waits and returns the handler's result. It also works for handlers that return nothing.
 - `start` returns a `Call` so you can wait later. Use `wait_unit` for a handler that returns nothing.
-- `send` returns an `Invocation` for a one-way message. Use `ctx.id_of(sent)?` to get its invocation id.
+- `send` sends a one-way message immediately.
+- `send_after` schedules a one-way message for delivery after a delay.
+
+Both send methods return an `Invocation`. Use `ctx.id_of(sent)?` to get its invocation id.
 
 Requests support `with_header`, `with_idempotency_key`, `with_scope` and `with_limit_key`. For example, `ctx.invoke(Counter.Request.add("ann", 1).with_idempotency_key("order-7"))?` deduplicates calls with that key.
 
-For a plain `Context`, the generated `T.Client.op(mut ctx, ...)`, `T.Start.op(mut ctx, ...)` and `T.Send.op(mut ctx, ...)` shortcuts still work. Use `T.Target.op(...)` when you need just the address, for example to attach to an invocation or schedule a message with `send_after`.
+The derive also generates `T.Target.op(...)` for attaching to a running invocation or checking its output.
 
-**Migrating existing handlers** — Drop `.base` from durable calls. Replace `T.Client.op(mut ctx.base, ...)` with `ctx.invoke(T.Request.op(...))` and use the corresponding `start` or `send` for asynchronous calls. The wrapped context is private, so helpers that took `mut ctx.base` should accept the handler's own context type. The old `ctx.send(target, input)` is now `ctx.send_target(target, input)`.
+### Choose a handler at runtime
+
+When you know the service and handler names at runtime, build a request from a `Target`. The type arguments to `Request.json` give the input and output types in that order.
+
+```blood
+let target = restate.Target.object("Counter", "ann", "add")
+let request = restate.Request.json<i64, i64>(target, 1)
+let count = ctx.invoke(request)?
+```
+
+Use `Request.unit<I>(target, input)` for a handler that returns nothing. For already encoded input, use `Request.from_bytes<O>(move target, move bytes)` or `Request.unit_from_bytes(move target, move bytes)`. Pass `[]` for a handler that takes no input.
 
 ### Settings
 
@@ -139,8 +153,7 @@ A time is a number and `ms`, `s`, `m`, `h` or `d`. Mistakes are compile errors. 
 | --- | --- |
 | Side effects | `run`, `run_result`, `run_result_with` |
 | Time | `sleep`, `timer` |
-| Typed requests | `invoke`, `start`, `send` |
-| Calls by target | `call`, `start_call`, `send_target`, `send_after` |
+| Other handlers | `invoke`, `start`, `send`, `send_after` |
 | Invocation ids and cancellation | `id_of`, `cancel` |
 | Running invocations | `attach`, `attach_target`, `peek_output`, `peek_output_target` |
 | Outside events | `awakeable`, `resolve_awakeable`, `reject_awakeable` |
@@ -174,7 +187,7 @@ let result = ctx.attach_target<str>(Signup.Target.run("ann"))?
 let earlier = ctx.peek_output_target<str>(Payments.Target.charge().with_idempotency_key("order-7"))?
 ```
 
-`Target.with_scope` and `with_limit_key` place a call in a Restate scope, and `ctx.scope()` and `ctx.limit_key()` read them. Restate 1.8.1 needs `experimental-enable-vqueues` and `experimental-enable-protocol-v7` for this.
+Use `request.with_scope("tenant-1").with_limit_key("gold")` to place a call in a scope and select its concurrency limit. The receiving handler can read both values with `ctx.scope()` and `ctx.limit_key()`. Restate 1.8.1 needs `experimental-enable-vqueues` and `experimental-enable-protocol-v7` for this.
 
 ## Errors
 

@@ -72,6 +72,16 @@ test "requests preserve public names, key, input and response type" {
     assert run.target.is_run && run.target.key == .Some("k2") && run.input.len() == 0
 }
 
+test "dynamic requests distinguish JSON null from no input" {
+    let target = Target.service("Mail", "deliver")
+    let json = Request.json<Option<str>, bool>(target, .None)
+    let unit = Request.unit<Option<str>>(target, .None)
+    let empty = Request.unit_from_bytes(move target, [])
+    assert std.text.from_utf8_lossy(json.input) == "null"
+    assert std.text.from_utf8_lossy(unit.input) == "null"
+    assert empty.input.len() == 0
+}
+
 test "only some targets name an invocation that already started" {
     assert (try Order.Target.run("k").encode_started()) is .Ok(_)
     assert (try Order.Target.status("k").encode_started()) is .Err(Error.Terminal { .. })

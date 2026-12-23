@@ -101,35 +101,10 @@ pub fn SharedObjectContext.send<O, D>(mut ctx: SharedObjectContext, request: Req
 pub fn WorkflowContext.send<O, D>(mut ctx: WorkflowContext, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } { ctx.base.send<O, D>(request)? }
 pub fn SharedWorkflowContext.send<O, D>(mut ctx: SharedWorkflowContext, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } { ctx.base.send<O, D>(request)? }
 
-pub fn ObjectContext.start_call_raw<O>(mut ctx: ObjectContext, target: Target, input: [u8]) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call_raw<O>(target, input)? }
-pub fn SharedObjectContext.start_call_raw<O>(mut ctx: SharedObjectContext, target: Target, input: [u8]) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call_raw<O>(target, input)? }
-pub fn WorkflowContext.start_call_raw<O>(mut ctx: WorkflowContext, target: Target, input: [u8]) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call_raw<O>(target, input)? }
-pub fn SharedWorkflowContext.start_call_raw<O>(mut ctx: SharedWorkflowContext, target: Target, input: [u8]) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call_raw<O>(target, input)? }
-
-pub fn ObjectContext.start_call<I: std.Json, O>(mut ctx: ObjectContext, target: Target, input: I) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call<I, O>(target, input)? }
-pub fn SharedObjectContext.start_call<I: std.Json, O>(mut ctx: SharedObjectContext, target: Target, input: I) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call<I, O>(target, input)? }
-pub fn WorkflowContext.start_call<I: std.Json, O>(mut ctx: WorkflowContext, target: Target, input: I) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call<I, O>(target, input)? }
-pub fn SharedWorkflowContext.start_call<I: std.Json, O>(mut ctx: SharedWorkflowContext, target: Target, input: I) -> Call<O> needs { Runtime } fails { Error } { ctx.base.start_call<I, O>(target, input)? }
-
-pub fn ObjectContext.call<I: std.Json, O: std.Json>(mut ctx: ObjectContext, target: Target, input: I) -> O needs { Runtime } fails { Error } { ctx.base.call<I, O>(target, input)? }
-pub fn SharedObjectContext.call<I: std.Json, O: std.Json>(mut ctx: SharedObjectContext, target: Target, input: I) -> O needs { Runtime } fails { Error } { ctx.base.call<I, O>(target, input)? }
-pub fn WorkflowContext.call<I: std.Json, O: std.Json>(mut ctx: WorkflowContext, target: Target, input: I) -> O needs { Runtime } fails { Error } { ctx.base.call<I, O>(target, input)? }
-pub fn SharedWorkflowContext.call<I: std.Json, O: std.Json>(mut ctx: SharedWorkflowContext, target: Target, input: I) -> O needs { Runtime } fails { Error } { ctx.base.call<I, O>(target, input)? }
-
-pub fn ObjectContext.send_raw(mut ctx: ObjectContext, target: Target, input: [u8], delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_raw(target, input, delay)? }
-pub fn SharedObjectContext.send_raw(mut ctx: SharedObjectContext, target: Target, input: [u8], delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_raw(target, input, delay)? }
-pub fn WorkflowContext.send_raw(mut ctx: WorkflowContext, target: Target, input: [u8], delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_raw(target, input, delay)? }
-pub fn SharedWorkflowContext.send_raw(mut ctx: SharedWorkflowContext, target: Target, input: [u8], delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_raw(target, input, delay)? }
-
-pub fn ObjectContext.send_target<I: std.Json>(mut ctx: ObjectContext, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_target<I>(target, input)? }
-pub fn SharedObjectContext.send_target<I: std.Json>(mut ctx: SharedObjectContext, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_target<I>(target, input)? }
-pub fn WorkflowContext.send_target<I: std.Json>(mut ctx: WorkflowContext, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_target<I>(target, input)? }
-pub fn SharedWorkflowContext.send_target<I: std.Json>(mut ctx: SharedWorkflowContext, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_target<I>(target, input)? }
-
-pub fn ObjectContext.send_after<I: std.Json>(mut ctx: ObjectContext, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<I>(target, input, delay)? }
-pub fn SharedObjectContext.send_after<I: std.Json>(mut ctx: SharedObjectContext, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<I>(target, input, delay)? }
-pub fn WorkflowContext.send_after<I: std.Json>(mut ctx: WorkflowContext, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<I>(target, input, delay)? }
-pub fn SharedWorkflowContext.send_after<I: std.Json>(mut ctx: SharedWorkflowContext, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<I>(target, input, delay)? }
+pub fn ObjectContext.send_after<O, D>(mut ctx: ObjectContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<O, D>(request, delay)? }
+pub fn SharedObjectContext.send_after<O, D>(mut ctx: SharedObjectContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<O, D>(request, delay)? }
+pub fn WorkflowContext.send_after<O, D>(mut ctx: WorkflowContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<O, D>(request, delay)? }
+pub fn SharedWorkflowContext.send_after<O, D>(mut ctx: SharedWorkflowContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after<O, D>(request, delay)? }
 
 pub fn ObjectContext.id_of(mut ctx: ObjectContext, i: Invocation) -> str needs { Runtime } fails { Error } { ctx.base.id_of(i)? }
 pub fn SharedObjectContext.id_of(mut ctx: SharedObjectContext, i: Invocation) -> str needs { Runtime } fails { Error } { ctx.base.id_of(i)? }
