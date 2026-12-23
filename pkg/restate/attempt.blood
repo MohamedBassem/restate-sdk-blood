@@ -8,16 +8,18 @@ struct Job {
     headers: Vec<Header>,
 }
 
-/// An attempt waiting for a thread.
+/// An attempt that hasn't got a thread yet: its connection feeds the state machine until it can run.
 linear struct Start {
     job: Job,
+    vm: Vm,
     inlet: std.sync.Channel<Inbound>,
     outlet: Outlet,
     crew: Crew,
 }
 
-fn Start.discard(move s: Start) {
-    let Start { inlet, outlet, crew, .. } = move s
+fn Start.discard(move s: Start) needs { Runtime } {
+    let Start { vm, inlet, outlet, crew, .. } = move s
+    vm.close()
     std.sync.Channel.release(move inlet)
     outlet.release()
     crew.release()
@@ -25,22 +27,17 @@ fn Start.discard(move s: Start) {
 
 priv struct HandlerInput { key: str, body: Vec<u8> }
 
-/// Runs one attempt from request to response. It always ends the response, so the connection can
-/// retire the stream.
+/// Takes in a piece of the request. True once the attempt can run, or never will.
+fn Start.feed(s: Start, bytes: [u8], last: bool) -> bool needs { Runtime } {
+    // A failure sticks to the state machine, so `is_ready` reports it.
+    if bytes.len() > 0 { let _ = Runtime.notify_input(s.vm.raw, bytes) }
+    if last { let _ = Runtime.notify_input_closed(s.vm.raw) }
+    last || !((try s.vm.is_ready()) is .Ok(false))
+}
+
+/// Runs one attempt to the end of its response, so that the connection can retire the stream.
 fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
-    let Start { job, inlet, outlet, crew } = move start
-    let vm = try { Vm.open(job.headers)? } catch {
-        VmRefused { code, message } => {
-            outlet.send(.Head { status: code, headers: [Header { name: "content-type", value: "text/plain" }] })
-            outlet.send(.Data { bytes: std.bytes.of_str(message) })
-            outlet.send(.End)
-            outlet.release()
-            std.sync.Channel.release(move inlet)
-            std.sync.Shared.with_mutex(crew.roster) { mut r => r.exit(false) }
-            crew.release()
-            return
-        }
-    }
+    let Start { job, vm, inlet, outlet, crew } = move start
     let ctx = Context { vm: move vm, inlet: move inlet, outlet: move outlet, crew: move crew }
     // When a step fails, the state machine has already queued whatever the runtime should hear about it.
     let clean = false
@@ -69,11 +66,10 @@ fn Context.close(move ctx: Context) needs { Runtime } {
     crew.release()
 }
 
-/// Answers the request and reads the handler's input.
+/// Reads the handler's input.
 priv fn Context.begin(mut ctx: Context) -> HandlerInput needs { Runtime } fails { Error } {
-    let (status, headers) = ctx.vm.response_head()?
-    ctx.outlet.send(.Head { status, headers })
-    while !ctx.vm.is_ready()? { ctx.pump()? }
+    // Only a request that broke off gets here before it is ready.
+    if !ctx.vm.is_ready()? { fail Error.AttemptEnded }
 
     let Input { id, key, seed, headers: sent, idempotency_key, scope, limit_key, body } = ctx.vm.input()?
     ctx.id = id

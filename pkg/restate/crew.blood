@@ -129,7 +129,7 @@ fn Crew.release(move c: Crew) {
 }
 
 /// Queues an attempt.
-fn Crew.assign(c: Crew, move start: Start) needs { std.sys.Net } {
+fn Crew.assign(c: Crew, move start: Start) needs { Runtime, std.sys.Net } {
     let hiring = std.sync.Shared.with_mutex(c.roster) { mut r =>
         r.enter()
         r.hired < std.num.min<u64>(r.active, r.limit)
@@ -143,7 +143,7 @@ fn Crew.assign(c: Crew, move start: Start) needs { std.sys.Net } {
     if hiring { c.hirer.wake() }
 }
 
-fn Duty.discard(move d: Duty) needs { std.sys.Net } {
+fn Duty.discard(move d: Duty) needs { Runtime, std.sys.Net } {
     match move d {
         .Connection { fd, crew } => {
             std.sys.Net.close_quiet(move fd)
