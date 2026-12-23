@@ -1,0 +1,400 @@
+/// The endpoint: cleartext HTTP/2 with prior knowledge, which is how Restate dials `http://` URLs.
+///
+/// Each connection gets a task that owns its socket and `http.H2Conn`, and runs its attempts on worker
+/// tasks forked inside its own scope. An attempt therefore never outlives its connection.
+namespace restate
+
+/// How [[serve]] listens.
+pub struct Options {
+    pub addr: std.sys.SocketAddr,
+    /// Restate's public keys (`publickeyv1_...`). When any are given, unsigned requests get a 401.
+    pub identity_keys: Vec<str> = [],
+    /// Attempts one connection runs at once; Restate queues the rest. Each one can hold a thread, and
+    /// Blood's pool stops at about 256.
+    pub max_concurrent: u32 = 200,
+}
+
+/// Listens on every interface.
+pub fn Options.port(port: u16) -> Options { Options { addr: std.sys.SocketAddr.unspecified(port) } }
+
+pub fn Options.with_identity_key(move o: Options, key: str) -> Options {
+    o.identity_keys.push(key.clone())
+    o
+}
+
+/// What every connection shares.
+priv struct Endpoint {
+    services: Vec<ServiceDef>,
+    manifest: str,
+    keys: Vec<u8>,
+    max_concurrent: u32,
+}
+
+/// An attempt that is still running.
+priv linear struct Live {
+    stream: u32,
+    sink: std.sync.Sink<Inbound>,
+}
+
+/// Response bytes waiting for flow-control credit.
+priv struct Reply {
+    stream: u32,
+    backlog: std.bytes.Bytes,
+    sent: u64 = 0,
+    ended: bool = false,
+}
+
+priv struct Wire {
+    h2: http.H2Conn,
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    written: u64 = 0,
+    replies: Vec<Reply> = [],
+    wants_write: bool = false,
+}
+
+priv const READ_CHUNK: u64 = 65_536
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
+priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+// ── Replies ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn Wire.reply_index(w: Wire, stream: u32) -> Option<u64> { w.replies.find_index { r => r.stream == stream } }
+
+/// Sends the head and opens a [[Reply]]. A stream that can't take it is reset, which does nothing
+/// when the peer already closed it.
+priv fn Wire.head(mut w: Wire, stream: u32, status: u16, headers: [Header]) {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(b":status", std.bytes.of_str("$status")),
+        http.H2Field.new(b"x-restate-server", b"restate-sdk-blood/0.1.0"),
+    ]
+    for h in headers { fields.push(http.H2Field.new(std.bytes.of_str(h.name), std.bytes.of_str(h.value))) }
+    if (try w.h2.send_headers(stream, move fields, false, mut w.output)) is .Ok(_) {
+        w.replies.push(Reply { stream, backlog: std.bytes.Bytes.new() })
+    } else {
+        w.h2.reset(stream, .Internal, mut w.output)
+    }
+}
+
+/// Answers a whole request at once.
+priv fn Wire.answer(mut w: Wire, stream: u32, status: u16, content_type: str, body: str) {
+    w.head(stream, status, [Header { name: "content-type", value: content_type.clone() }])
+    if w.reply_index(stream) is .Some(i) {
+        w.replies[i].backlog.push_str(body)
+        w.replies[i].ended = true
+    }
+}
+
+/// Moves backlog into the connection as far as both flow-control windows allow. Feeding only what
+/// fits keeps `H2Conn`'s bounded send queue empty, however large a response gets.
+priv fn Wire.pump_replies(mut w: Wire) {
+    let i: u64 = 0
+    while i < w.replies.len() {
+        let stream = w.replies[i].stream
+        let left = w.replies[i].backlog.len() - w.replies[i].sent
+        let credit = std.num.max<i64>(w.h2.send_credit(stream), 0).to_u64()
+        let n = std.num.min<u64>(left, credit)
+        let last = w.replies[i].ended && n == left
+        let from = w.replies[i].sent
+        let alive = if n > 0 || last {
+            let chunk = w.replies[i].backlog.view_range(from, from + n).to_vec()
+            (try w.h2.send_data(stream, chunk, last, mut w.output)) is .Ok(_)
+        } else { true }
+        if last || !alive {
+            let _ = w.replies.swap_remove(i) ?? Reply { stream: 0, backlog: std.bytes.Bytes.new() }
+            continue
+        }
+        w.replies[i].sent += n
+        if w.replies[i].sent == w.replies[i].backlog.len() {
+            w.replies[i].backlog.clear()
+            w.replies[i].sent = 0
+        }
+        i += 1
+    }
+}
+
+// ── Requests ────────────────────────────────────────────────────────────────────────────────
+
+priv enum Route {
+    Invoke { job: Job },
+    Answer { status: u16, content_type: str, body: str },
+}
+
+priv fn refuse(status: u16, body: str) -> Route { .Answer { status, content_type: "text/plain", body: body.clone() } }
+
+priv fn header_value(headers: [Header], name: str) -> str {
+    for h in headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+/// Restate may mount an endpoint under a prefix, so only the end of the path counts.
+priv fn route(e: Endpoint, move headers: Vec<Header>) -> Route needs { Runtime } {
+    let target = header_value(headers, ":path")
+    let path = target.split("?")[0].clone()
+
+    let raw = std.bytes.Bytes.new()
+    put_headers(mut raw, headers)
+    if Runtime.verify_identity(e.keys, raw, path) != 0 { return refuse(401u16, "request identity verification failed") }
+
+    let parts = path.split("/")
+    let n = parts.len()
+    if parts[n - 1] == "health" { return refuse(200u16, "ok") }
+    if parts[n - 1] == "discover" {
+        return match manifest_version(header_value(headers, "accept")) {
+            .Some(content_type) => .Answer { status: 200u16, content_type, body: e.manifest.clone() },
+            .None => refuse(415u16, "unsupported discovery protocol version"),
+        }
+    }
+    if n < 3 || parts[n - 3] != "invoke" { return refuse(404u16, "not found") }
+    let service = parts[n - 2].clone()
+    let handler = parts[n - 1].clone()
+    let known = for s in e.services {
+        if s.name == service && s.handlers.any({ h => h.name == handler }) { break true }
+    } else { false }
+    if !known { return refuse(404u16, "no handler `${service}/${handler}`") }
+    .Invoke { job: Job { service, handler, headers } }
+}
+
+priv fn plain_headers(fields: [http.H2Field]) -> Vec<Header> {
+    [Header { name: std.text.from_utf8_lossy(f.name), value: std.text.from_utf8_lossy(f.value) } for f in fields]
+}
+
+// ── Connections ─────────────────────────────────────────────────────────────────────────────
+
+priv fn live_index(live: Vec<Live>, stream: u32) -> Option<u64> {
+    for i in 0..live.len_linear() { if live[i].stream == stream { return .Some(i) } }
+    .None
+}
+
+/// Drops the connection's end, which also unblocks an attempt that still waits for input.
+priv fn Live.finish(move l: Live) {
+    let Live { sink, .. } = move l
+    sink.close()
+    std.sync.Sink.release(move sink)
+}
+
+/// Serves one connection until the peer leaves, the protocol breaks, or the server shuts down.
+priv fn serve_connection(e: Endpoint, move fd: std.os.Fd)
+    needs { Runtime, Dispatch, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move waker)
+    let outbox = std.sync.Channel.unbounded<Outbound>()
+    defer std.sync.Channel.release(move outbox)
+    // Releasing a channel's last sink closes it, so hold one for as long as attempts may start.
+    let keep_open = outbox.sink()
+    defer std.sync.Sink.release(move keep_open)
+    let starts = std.sync.Channel.unbounded<Start>()
+    defer std.sync.Channel.close_drain(move starts) { move s => s.discard() }
+
+    let output = std.bytes.Bytes.new()
+    let config = http.H2Config { max_streams: e.max_concurrent, max_resets: std.u64.MAX, ..http.H2Config.streaming() }
+    let h2 = http.H2Conn.open(.Server, config, mut output)
+    let w = Wire { h2: move h2, input: std.bytes.Bytes.new(), output: move output }
+    let events: Vec<std.sys.PollEvent> = []
+
+    scope {
+        let live: Vec<Live> = Vec.new_linear<Live>()
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while !std.tasks.scope_cancelled() {
+            drain_outbox(mut w, mut live, outbox)
+            w.pump_replies()
+            if !(w.flush(fd)) { break }
+            if !(w.arm(mut poller, fd)) { break }
+            events.clear()
+            if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) { break }
+            let readable = events.any { ev => ev.token == SOCKET && (ev.readable || ev.hangup || ev.error) }
+            if !readable { continue }
+            if !(w.fill(fd)) { break }
+            if !(receive(e, mut w, mut live, starts, outbox, waker)) {
+                // A connection error queued a GOAWAY that says why.
+                let _ = w.flush(fd)
+                break
+            }
+            // One worker per live attempt, since any of them may block for long.
+            while workers.len_linear() < live.len_linear() { workers.push_linear(fork { work(starts) }) }
+        }
+        for l in move live { l.finish() }
+        starts.close()
+        for t in move workers { std.tasks.Task.join_ok<()>(move t) }
+    }
+}
+
+/// Applies everything the attempts have produced since the last turn.
+priv fn drain_outbox(mut w: Wire, mut live: Vec<Live>, outbox: std.sync.Channel<Outbound>) {
+    while outbox.try_recv() is .Ok(message) {
+        let Outbound { stream, body } = message
+        let over = body is .End | .Abort
+        match body {
+            .Head { status, headers } => w.head(stream, status, headers),
+            .Data { bytes } => if w.reply_index(stream) is .Some(i) { w.replies[i].backlog.push_bytes(bytes) },
+            .End => if w.reply_index(stream) is .Some(i) { w.replies[i].ended = true },
+            .Abort => {
+                w.replies.retain { r => r.stream != stream }
+                w.h2.reset(stream, .Internal, mut w.output)
+            },
+        }
+        if over && live_index(live, stream) is .Some(i) {
+            if (try live.swap_remove(i)) is .Ok(l) { l.finish() }
+        }
+    }
+}
+
+/// Writes queued output; false once the peer is gone.
+priv fn Wire.flush(mut w: Wire, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    while w.written < w.output.len() {
+        let sent = try std.sys.Net.send_from(fd, w.output, w.written)
+        match sent {
+            .Ok(n) => w.written += n,
+            .Err(e) => return would_block(e),
+        }
+    }
+    w.output.clear()
+    w.written = 0
+    true
+}
+
+/// Watches for writability only while output is stuck.
+priv fn Wire.arm(mut w: Wire, mut poller: std.sys.Poller, fd: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let wants = w.output.len() > 0
+    if wants == w.wants_write { return true }
+    let interest = std.sys.Interest.of(.Readable)
+    if wants { interest = interest.with(.Writable) }
+    w.wants_write = wants
+    (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), SOCKET, interest)) is .Ok(_)
+}
+
+/// Reads what the socket has; false on EOF or error.
+priv fn Wire.fill(mut w: Wire, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let got = try std.sys.Net.recv_upto(fd, mut w.input, READ_CHUNK)
+    match got {
+        .Ok(n) => n > 0,
+        .Err(e) => would_block(e),
+    }
+}
+
+/// Handles every complete frame in the input; false when the connection has to close.
+priv fn receive(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.sync.Channel<Start>, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker)
+    -> bool needs { Runtime } {
+    let at: u64 = 0
+    loop {
+        let got = try w.h2.receive_stream(w.input.view_of(), mut at, mut w.output)
+        match move got {
+            .Ok(.Some(event)) => handle_event(e, mut w, mut live, starts, outbox, waker, move event),
+            .Ok(.None) => break,
+            // A stream error already queued its reset, and the other streams go on.
+            .Err(err) => if err.stream == 0 { return false } else {
+                if live_index(live, err.stream) is .Some(i) { live[i].sink.close() }
+            },
+        }
+    }
+    w.input.consume(at)
+    true
+}
+
+priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, starts: std.sync.Channel<Start>, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker, move event: http.H2StreamEvent)
+    needs { Runtime } {
+    match move event {
+        .Headers { stream, headers, end_stream } => match route(e, plain_headers(headers)) {
+            .Answer { status, content_type, body } => w.answer(stream, status, content_type, body),
+            .Invoke { job } => {
+                let inlet = std.sync.Channel.unbounded<Inbound>()
+                let sink = inlet.sink()
+                if end_stream { let _ = sink.send(.End) }
+                let outlet = Outlet { stream, sink: outbox.sink(), waker: waker.share() }
+                live.push_linear(Live { stream, sink: move sink })
+                // `starts` is unbounded and only closes after the last event.
+                if starts.send(Start { job, inlet: move inlet, outlet: move outlet }) is .Err(.Closed { item } | .Full { item }) {
+                    item.discard()
+                }
+            },
+        },
+        .Data { stream, bytes, end_stream } => {
+            w.h2.release_stream_capacity(stream, bytes.len(), mut w.output) ?? ()
+            if live_index(live, stream) is .Some(i) {
+                if bytes.len() > 0 { let _ = live[i].sink.send(.Data { bytes }) }
+                if end_stream { let _ = live[i].sink.send(.End) }
+            }
+        },
+        .Trailers { stream, .. } => if live_index(live, stream) is .Some(i) { let _ = live[i].sink.send(.End) },
+        .Reset { stream, .. } => {
+            w.replies.retain { r => r.stream != stream }
+            if live_index(live, stream) is .Some(i) { live[i].sink.close() }
+        },
+        .Informational { .. } | .GoAway { .. } => (),
+    }
+}
+
+// ── The listener ────────────────────────────────────────────────────────────────────────────
+
+/// Serves connections one after the other until `sockets` closes.
+priv fn serve_sockets(e: Endpoint, sockets: std.sync.Channel<std.os.Fd>, open: std.sync.Atomic<u64>)
+    needs { Runtime, Dispatch, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    while (try sockets.recv()) is .Ok(fd) {
+        // A connection that can't be set up is dropped, and Restate dials again.
+        serve_connection(e, move fd) ?? ()
+        open.fetch_sub(1, .Relaxed)
+    }
+}
+
+/// Serves the provided [[Dispatch]] chain until `SIGINT` or `SIGTERM`. Attempts cut short by the
+/// shutdown are retried by Restate.
+pub fn serve(options: Options)
+    needs { Runtime, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let services: Vec<ServiceDef> = []
+    Dispatch.describe(mut services)
+    let keys = std.bytes.Bytes.new()
+    keys.push_u32_le(options.identity_keys.len().to_u32())
+    for k in options.identity_keys { put_str(mut keys, k) }
+    let e = Endpoint {
+        manifest: manifest(services, Runtime.min_protocol_version(), Runtime.max_protocol_version()),
+        services,
+        keys: std.bytes.Bytes.into_vec(move keys),
+        max_concurrent: options.max_concurrent,
+    }
+
+    let listener = std.sys.Net.listen(options.addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    let sockets = std.sync.Channel.unbounded<std.os.Fd>()
+    defer std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+    let open = std.sync.Atomic.new(0u64)
+    scope {
+        let connections: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            events.clear()
+            if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) { break }
+            if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { break }
+            while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                open.fetch_add(1, .Relaxed)
+                if sockets.send(move fd) is .Err(.Closed { item } | .Full { item }) { std.sys.Net.close_quiet(move item) }
+                if connections.len_linear() < open.load(.Relaxed) { connections.push_linear(fork { serve_sockets(e, sockets, open) }) }
+            }
+        }
+        sockets.close()
+        std.tasks.scope_token().cancel()
+        for c in move connections { std.tasks.Task.join_ok<()>(move c) }
+    }
+}

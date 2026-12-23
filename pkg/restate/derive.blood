@@ -1,0 +1,376 @@
+/// Turns a plain Blood `service` into a Restate one.
+///
+/// ```blood
+/// @derive(restate.Object)
+/// pub shareable service Counter {
+///     fn add(mut ctx: restate.Context, delta: i64) -> i64 fails { restate.Error };
+///     @restate.shared
+///     fn get(mut ctx: restate.Context) -> i64 fails { restate.Error };
+/// }
+/// ```
+///
+/// A handler takes the context, then at most one input, and may fail with [[Error]]. Input and output
+/// travel as JSON, so their types need `std.Json`. The derive writes, for a service `T`:
+///
+/// - `layer T.Bind`: adds it to the [[Dispatch]] chain that [[serve]] runs.
+/// - `T.Client.op(mut ctx, input)`: calls a handler and waits.
+/// - `T.Start.op(mut ctx, input)`: calls a handler and returns a [[Call]] to wait on later.
+/// - `T.Send.op(mut ctx, input)`: sends a one-way message.
+/// - `T.Target.op()`: addresses a handler, for [[Context.send_after]] or idempotency keys.
+///
+/// For an object or a workflow, each of them takes the key before the input.
+namespace restate
+
+/// Marks a virtual object's handler that may run alongside others, with read-only state.
+pub trait shared {}
+
+/// Overrides the name Restate knows a service or handler by: `@restate.name(is: "greetUser")`.
+pub trait name {}
+
+/// Derives a stateless service.
+@deriver(
+    derive_service,
+    outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
+    uses: [
+        shared, name, Context, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
+        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
+        restate.derived.call, restate.derived.call_unit, restate.derived.send,
+    ],
+)
+pub trait Service {}
+
+/// Derives a virtual object. Handlers run one at a time per key unless marked `@restate.shared`.
+@deriver(
+    derive_object,
+    outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
+    uses: [
+        shared, name, Context, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
+        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
+        restate.derived.call, restate.derived.call_unit, restate.derived.send,
+    ],
+)
+pub trait Object {}
+
+/// Derives a workflow: `run` executes once per key, and every other handler is shared.
+@deriver(
+    derive_workflow,
+    outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
+    uses: [
+        shared, name, Context, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
+        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
+        restate.derived.call, restate.derived.call_unit, restate.derived.send,
+    ],
+)
+pub trait Workflow {}
+
+@budget(max_steps: 12000000)
+pub fn derive_service(s: std.meta.Schema) -> std.meta.DerivePlan { derive(s, .Service) }
+
+@budget(max_steps: 12000000)
+pub fn derive_object(s: std.meta.Schema) -> std.meta.DerivePlan { derive(s, .Object) }
+
+@budget(max_steps: 12000000)
+pub fn derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan { derive(s, .Workflow) }
+
+// ── Planning ────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct OpInput { ty: std.meta.Ty, by_move: bool }
+
+/// One handler, checked.
+priv struct Op {
+    op: str,
+    name: str,
+    doc: str,
+    kind: HandlerKind,
+    input: Option<OpInput>,
+    returns: std.meta.Ty,
+    returns_output: bool,
+    fallible: bool,
+}
+
+priv struct Plan {
+    short_name: str,
+    name: str,
+    doc: str,
+    kind: ServiceKind,
+    ops: Vec<Op>,
+}
+
+priv fn refused(field: str, move reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason } }
+
+priv fn node(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.TyNode {
+    match s.types[ty.id] {
+        std.meta.TyNode.View { elem } => s.types[elem.id].clone(),
+        other => other.clone(),
+    }
+}
+
+/// Restate's rule: a letter, or `_` and then a letter or digit, followed by letters, digits and `_`.
+/// Service names may also contain `.` and `-`.
+priv fn valid_name(name: str, is_service: bool) -> bool {
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9'
+        let fits = if i == 0 { letter || (c == '_' && bytes.len() > 1) }
+            else if i == 1 && bytes[0] == '_' { letter || digit }
+            else { letter || digit || c == '_' || (is_service && (c == '.' || c == '-')) }
+        if !fits { return false }
+    }
+    bytes.len() > 0
+}
+
+/// The value of `@restate.name(is: "...")`, if it is there.
+priv fn renamed(owner: str, attrs: [std.meta.Attr], marker: std.meta.Def) -> Option<str> fails { std.meta.Refused } {
+    for a in attrs {
+        if a.by.id != marker.id { continue }
+        if a.args.len() == 1 && a.args[0].key == "is" && a.args[0].value is std.meta.AttrValue.Str { value } && !value.is_empty() {
+            return .Some(value.clone())
+        }
+        fail refused(owner, "write the name as `@restate.name(is: \"...\")`")
+    }
+    .None
+}
+
+priv fn plan_op(s: std.meta.Schema, kind: ServiceKind, op: std.meta.OpSig) -> Op fails { std.meta.Refused } {
+    let id: str = op.sig.name.clone()
+    let context = std.meta.declared_use(s, "restate.Context")?
+    let error = std.meta.declared_use(s, "restate.Error")?
+    let params = op.sig.params
+    let takes_ctx = params.len() > 0 && std.meta.is_inout(params[0].convention)
+        && node(s, params[0].ty) is std.meta.TyNode.Named { def, .. } && def.id == context.id
+    if !takes_ctx { fail refused(id, "a handler's first parameter must be `mut ctx: restate.Context`") }
+    if params.len() > 2 { fail refused(id, "a handler takes at most one input after `ctx`; group several in a struct") }
+    for e in op.sig.fails {
+        if e.id != error.id { fail refused(id, "a handler may only fail with `restate.Error`") }
+    }
+    let input: Option<OpInput> = .None
+    if params.len() == 2 {
+        let p = params[1]
+        if std.meta.is_inout(p.convention) { fail refused(id, "the input can't be `mut`: it is a copy of what the caller sent") }
+        if node(s, p.ty) is std.meta.TyNode.Slice { .. } { fail refused(id, "take a `Vec<T>` instead of a slice, since the input is decoded from JSON") }
+        let ty = match s.types[p.ty.id] { std.meta.TyNode.View { elem } => elem, _ => p.ty }
+        input = .Some(OpInput { ty, by_move: !std.meta.is_read(p.convention) })
+    }
+    let shared = std.meta.declared_use(s, "restate.shared")?
+    let is_shared = for a in op.attrs { if a.by.id == shared.id { break true } } else { false }
+    if is_shared && kind != .Object { fail refused(id, "`@restate.shared` only applies to a virtual object's handlers") }
+    let handler_kind: HandlerKind = match kind {
+        .Service => .Unkeyed,
+        .Object => if is_shared { .Shared } else { .Exclusive },
+        .Workflow => if id == "run" { .Run } else { .Shared },
+    }
+    let public_name = renamed(id, op.attrs, std.meta.declared_use(s, "restate.name")?)? ?? id
+    if !valid_name(public_name, false) { fail refused(id, "Restate handler names consist of letters, digits and `_`, unlike `${public_name}`") }
+    Op {
+        name: public_name,
+        op: id,
+        doc: op.doc.clone(),
+        kind: handler_kind,
+        input,
+        returns: op.sig.return_type,
+        returns_output: !(node(s, op.sig.return_type) is std.meta.TyNode.Unit),
+        fallible: op.sig.fails.len() > 0,
+    }
+}
+
+priv fn plan(s: std.meta.Schema, kind: ServiceKind) -> Plan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, attrs, doc, .. } = info.shape else {
+        fail refused("", "only a `service` can be a Restate service")
+    }
+    if ops.len() == 0 { fail refused("", "a Restate service needs at least one handler") }
+    let short_name: str = info.name.clone()
+    let planned: Vec<Op> = []
+    for op in ops {
+        let next = plan_op(s, kind, op)?
+        for before in planned { if before.name == next.name { fail refused(next.op, "two handlers are named `${next.name}`") } }
+        planned.push(next)
+    }
+    if kind == .Workflow && !planned.any({ o => o.op == "run" }) { fail refused("", "a workflow needs a `run` handler") }
+    let public_name = renamed("", attrs, std.meta.declared_use(s, "restate.name")?)? ?? short_name
+    if !valid_name(public_name, true) { fail refused("", "Restate service names consist of letters, digits, `_`, `.` and `-`, unlike `${public_name}`") }
+    Plan {
+        name: public_name,
+        short_name,
+        doc: doc.clone(),
+        kind,
+        ops: planned,
+    }
+}
+
+// ── Emission ────────────────────────────────────────────────────────────────────────────────
+
+priv fn lit(mut b: std.meta.Builder, move value: str) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value } }))
+}
+
+priv fn flag(mut b: std.meta.Builder, value: bool) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } }))
+}
+
+priv fn code(mut b: std.meta.Builder, value: u8) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value } }))
+}
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: false, member: "", args })
+}
+
+priv fn member(mut b: std.meta.Builder, callee: std.meta.Def, name: str, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: [], has_member: true, member: name.clone(), args })
+}
+
+priv fn propagate(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value })
+}
+
+priv fn block(mut b: std.meta.Builder, move stmts: Vec<std.meta.Expr>, tail: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+}
+
+priv fn read_local(mut b: std.meta.Builder, name: str) -> std.meta.CallArg { std.meta.read_arg(std.meta.local(mut b, name)) }
+priv fn mut_local(mut b: std.meta.Builder, name: str) -> std.meta.CallArg { std.meta.inout_arg(std.meta.local(mut b, name)) }
+
+priv fn named(mut b: std.meta.Builder, def: std.meta.Def, move args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args })
+}
+
+priv fn kind_code(k: ServiceKind) -> u8 { match k { .Service => 0, .Object => 1, .Workflow => 2 } }
+priv fn handler_code(k: HandlerKind) -> u8 { match k { .Unkeyed => 0, .Exclusive => 1, .Shared => 2, .Run => 3 } }
+
+/// `layer {T}.Bind: Dispatch needs { T, Dispatch }`, which asks the layer below about anything else.
+priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.meta.Item fails { std.meta.Refused } {
+    let dispatch = std.meta.declared_use(s, "restate.Dispatch")?
+
+    let out = mut_local(mut b, "out")
+    let stmts: Vec<std.meta.Expr> = [member(mut b, dispatch, "describe", [out])]
+    let service = std.meta.declared_use(s, "restate.derived.service")?
+    let args: Vec<std.meta.CallArg> = [mut_local(mut b, "out"), lit(mut b, p.name.clone()), code(mut b, kind_code(p.kind)), lit(mut b, p.doc.clone())]
+    stmts.push(call(mut b, service, [], move args))
+    let handler = std.meta.declared_use(s, "restate.derived.handler")?
+    for op in p.ops {
+        let args: Vec<std.meta.CallArg> = [
+            mut_local(mut b, "out"), lit(mut b, op.name.clone()), code(mut b, handler_code(op.kind)), lit(mut b, op.doc.clone()),
+            flag(mut b, op.input is .Some(_)), flag(mut b, op.returns_output),
+        ]
+        stmts.push(call(mut b, handler, [], move args))
+    }
+    let unit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit })
+    let describe = block(mut b, move stmts, unit)
+
+    let rest: Vec<std.meta.CallArg> = [read_local(mut b, "service"), read_local(mut b, "handler"), mut_local(mut b, "ctx"), read_local(mut b, "input")]
+    let below = member(mut b, dispatch, "invoke", move rest)
+    let invoke = propagate(mut b, below)
+    let matches = std.meta.declared_use(s, "restate.derived.matches")?
+    for op in p.ops {
+        let ours: Vec<std.meta.CallArg> = [read_local(mut b, "service"), read_local(mut b, "handler"), lit(mut b, p.name.clone()), lit(mut b, op.name.clone())]
+        let cond = call(mut b, matches, [], move ours)
+        let then = invoke_op(s, mut b, op)?
+        invoke = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond, then_branch: then, else_branch: invoke })
+    }
+
+    std.meta.Item.Layer {
+        name: "${p.short_name}.Bind",
+        params: [],
+        needs: [named(mut b, s.target, []), named(mut b, dispatch, [])],
+        ops: [
+            std.meta.ImplFn { name: "describe", overflow: .Default, body: describe },
+            std.meta.ImplFn { name: "invoke", overflow: .Default, body: invoke },
+        ],
+        target: .Some(dispatch),
+    }
+}
+
+/// `output(T.op(mut ctx, input(bytes)?)?)`
+priv fn invoke_op(s: std.meta.Schema, mut b: std.meta.Builder, op: Op) -> std.meta.Expr fails { std.meta.Refused } {
+    let args: Vec<std.meta.CallArg> = [mut_local(mut b, "ctx")]
+    if op.input is .Some(input) {
+        let bytes = read_local(mut b, "input")
+        let decoded = call(mut b, std.meta.declared_use(s, "restate.derived.input")?, [input.ty], [bytes])
+        let value = propagate(mut b, decoded)
+        args.push(std.meta.CallArg { convention: if input.by_move { .Move } else { .Read }, value })
+    }
+    let got = member(mut b, s.target, op.op, move args)
+    if op.fallible { got = propagate(mut b, got) }
+    if op.returns_output {
+        return call(mut b, std.meta.declared_use(s, "restate.derived.output")?, [op.returns], [std.meta.read_arg(got)])
+    }
+    let empty = call(mut b, std.meta.declared_use(s, "restate.derived.empty")?, [], [])
+    block(mut b, [got], empty)
+}
+
+/// Which of the four functions a handler gets.
+@derive(Copy, Eq)
+priv enum Way { Client, Start, Send, Target }
+
+/// `fn {T}.{way}.{op}(mut ctx, key, input)`
+priv fn caller(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, op: Op, way: Way) -> std.meta.Item fails { std.meta.Refused } {
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let params: Vec<std.meta.ParamSig> = []
+    if way != .Target {
+        let ty = named(mut b, std.meta.declared_use(s, "restate.Context")?, [])
+        params.push(std.meta.ParamSig { name: "ctx", ty, convention: .Inout, attrs: [], refined: .None })
+    }
+    let service = lit(mut b, p.name.clone())
+    let handler = lit(mut b, op.name.clone())
+    let target = if p.kind == .Service {
+        call(mut b, std.meta.declared_use(s, "restate.derived.service_target")?, [], [service, handler])
+    } else {
+        let key = std.meta.read_arg(std.meta.param(mut b, params.len().to_u32()))
+        params.push(std.meta.ParamSig { name: "key", ty: str_ty, convention: .Read, attrs: [], refined: .None })
+        call(mut b, std.meta.declared_use(s, "restate.derived.object_target")?, [], [service, key, handler])
+    }
+    let target_ty = named(mut b, std.meta.declared_use(s, "restate.Target")?, [])
+    let way_name = match way { .Client => "Client", .Start => "Start", .Send => "Send", .Target => "Target" }
+    let name = "${p.short_name}.${way_name}.${op.op}"
+    if way == .Target {
+        return std.meta.Item.Fn { name, params, return_type: target_ty, needs: [], overflow: .Default, body: target }
+    }
+
+    let bytes = if op.input is .Some(input) {
+        let value = std.meta.read_arg(std.meta.param(mut b, params.len().to_u32()))
+        params.push(std.meta.ParamSig { name: "input", ty: input.ty, convention: .Read, attrs: [], refined: .None })
+        call(mut b, std.meta.declared_use(s, "restate.derived.output")?, [input.ty], [value])
+    } else {
+        call(mut b, std.meta.declared_use(s, "restate.derived.empty")?, [], [])
+    }
+    let ctx = std.meta.inout_arg(std.meta.param(mut b, 0))
+    let args: Vec<std.meta.CallArg> = [ctx, std.meta.read_arg(target), std.meta.read_arg(bytes)]
+    let (made, return_type) = match way {
+        .Start => (
+            call(mut b, std.meta.declared_use(s, "restate.Context.start_call_raw")?, [op.returns], move args),
+            named(mut b, std.meta.declared_use(s, "restate.Call")?, [op.returns]),
+        ),
+        .Send => (
+            call(mut b, std.meta.declared_use(s, "restate.derived.send")?, [], move args),
+            named(mut b, std.meta.declared_use(s, "restate.Invocation")?, []),
+        ),
+        _ => if op.returns_output {
+            (call(mut b, std.meta.declared_use(s, "restate.derived.call")?, [op.returns], move args), op.returns)
+        } else {
+            (call(mut b, std.meta.declared_use(s, "restate.derived.call_unit")?, [], move args), op.returns)
+        },
+    }
+    let runtime = named(mut b, std.meta.declared_use(s, "restate.Runtime")?, [])
+    std.meta.Item.Fn { name, params, return_type, needs: [runtime], overflow: .Default, body: propagate(mut b, made) }
+}
+
+priv fn derive(s: std.meta.Schema, kind: ServiceKind) -> std.meta.DerivePlan {
+    try {
+        let p = plan(s, kind)?
+        let b = std.meta.builder(s)
+        let items: Vec<std.meta.Item> = [bind_layer(s, mut b, p)?]
+        for op in p.ops {
+            for way in [Way.Client, .Start, .Send, .Target] { items.push(caller(s, mut b, p, op, way)?) }
+        }
+        std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

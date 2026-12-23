@@ -1,0 +1,48 @@
+/// A workflow that sends a verification code and waits, possibly for days, until someone enters it.
+namespace signup
+
+@derive(std.Json)
+pub struct User { name: str, email: str }
+
+/// Keyed by user id. `run` executes once per key.
+@derive(restate.Workflow)
+pub shareable service Signup {
+    fn run(mut ctx: restate.Context, user: User) -> bool fails { restate.Error };
+    /// Call this when the user enters the code from the email.
+    fn verify(mut ctx: restate.Context, code: str) fails { restate.Error };
+}
+
+/// Sends email. `Mailer.Log` only prints; put a real one here.
+pub shareable service Mailer {
+    fn send(to: str, body: str) fails { restate.Error };
+}
+
+layer Mailer.Log: Mailer needs { std.sys.Stdio } {
+    fn send(to: str, body: str) fails { restate.Error } { std.sys.Stdio.eprintln("to ${to}: ${body}") }
+}
+
+layer Signup.Live: Signup needs { restate.Runtime, Mailer } {
+    fn run(mut ctx: restate.Context, user: User) -> bool fails { restate.Error } {
+        let code = ctx.random_uuid()
+        // Journaled, so a retry after this point doesn't send a second email.
+        ctx.run_result_with<bool>("send code", restate.RetryPolicy.attempts(5)) {
+            try { Mailer.send(user.email, "Hi ${user.name}, your code is ${code}")?; true }
+        }?
+
+        let entered = ctx.promise<str>("code")?
+        let deadline = ctx.timer(std.time.seconds(24 * 60 * 60))?
+        if ctx.wait_any([entered.handle(), deadline.handle()])? == 1 { return false }
+        ctx.wait(move entered)? == code
+    }
+
+    fn verify(mut ctx: restate.Context, code: str) fails { restate.Error } { ctx.resolve_promise("code", code)? }
+}
+
+fn main() fails { std.sys.IoError } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
+        Mailer.Log, Signup.Live, Signup.Bind,
+    } {
+        restate.serve(restate.Options.port(9080))?
+    }
+}

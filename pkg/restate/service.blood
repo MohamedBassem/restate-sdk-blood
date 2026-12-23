@@ -1,0 +1,121 @@
+/// Service definitions, the discovery manifest, and the seam between the server and your handlers.
+namespace restate
+
+@derive(Copy, Eq, Show)
+pub enum ServiceKind { Service, Object, Workflow }
+
+/// How calls to one key interleave. A plain service has no keys, so its handlers are `.Unkeyed`.
+@derive(Copy, Eq, Show)
+pub enum HandlerKind {
+    Unkeyed,
+    /// One call at a time per key, with write access to its state.
+    Exclusive,
+    /// Any number at once, with read-only state.
+    Shared,
+    /// The body of a workflow, which runs once per key.
+    Run,
+}
+
+pub struct HandlerDef {
+    pub name: str,
+    pub kind: HandlerKind,
+    pub doc: str = "",
+    /// Whether the handler takes a JSON body; without one Restate rejects requests that carry it.
+    pub takes_input: bool = true,
+    pub returns_output: bool = true,
+}
+
+pub struct ServiceDef {
+    pub name: str,
+    pub kind: ServiceKind,
+    pub doc: str = "",
+    pub handlers: Vec<HandlerDef>,
+}
+
+/// Every service an endpoint serves.
+///
+/// `@derive(restate.Service)` writes a layer `{T}.Bind` that adds one service and passes the rest on,
+/// so stack as many as you like, in any order:
+/// `provide { restate.Dispatch.None, Greeter.Bind, Counter.Bind }`.
+pub shareable service Dispatch {
+    fn describe(mut out: Vec<ServiceDef>);
+    /// Runs one handler: JSON in, JSON out, and empty for `()`.
+    fn invoke(service: str, handler: str, mut ctx: Context, input: [u8]) -> Vec<u8> fails { Error };
+}
+
+/// The end of the chain: serves nothing.
+pub layer restate.Dispatch.None: Dispatch {
+    fn describe(mut _out: Vec<ServiceDef>) {}
+    fn invoke(service: str, handler: str, mut _ctx: Context, _input: [u8]) -> Vec<u8> fails { Error } {
+        fail Error.Terminal { code: 404u16, message: "no handler `${service}/${handler}`" }
+    }
+}
+
+// ── Discovery ───────────────────────────────────────────────────────────────────────────────
+
+priv const JSON: str = "application/json"
+priv const MANIFEST_PREFIX: str = "application/vnd.restate.endpointmanifest.v"
+
+@derive(std.Json)
+priv struct PayloadJson {
+    @std.Json(omit_empty: true) required: Option<bool> = .None,
+    @std.Json(rename: "contentType", omit_empty: true) content_type: str = "",
+}
+
+@derive(std.Json)
+priv struct HandlerJson {
+    name: str,
+    @std.Json(omit_empty: true) ty: str = "",
+    @std.Json(omit_empty: true) documentation: str = "",
+    input: PayloadJson,
+    output: PayloadJson,
+}
+
+@derive(std.Json)
+priv struct ServiceJson {
+    name: str,
+    ty: str,
+    @std.Json(omit_empty: true) documentation: str = "",
+    handlers: Vec<HandlerJson>,
+}
+
+@derive(std.Json)
+priv struct ManifestJson {
+    @std.Json(rename: "protocolMode") protocol_mode: str,
+    @std.Json(rename: "minProtocolVersion") min_version: u32,
+    @std.Json(rename: "maxProtocolVersion") max_version: u32,
+    services: Vec<ServiceJson>,
+}
+
+priv fn handler_json(h: HandlerDef) -> HandlerJson {
+    HandlerJson {
+        name: h.name.clone(),
+        ty: match h.kind { .Unkeyed => "", .Exclusive => "EXCLUSIVE", .Shared => "SHARED", .Run => "WORKFLOW" },
+        documentation: h.doc.clone(),
+        input: if h.takes_input { PayloadJson { required: .Some(true), content_type: JSON } } else { PayloadJson {} },
+        output: if h.returns_output { PayloadJson { content_type: JSON } } else { PayloadJson {} },
+    }
+}
+
+fn manifest(services: [ServiceDef], min_version: u32, max_version: u32) -> str {
+    let out: Vec<ServiceJson> = []
+    for s in services {
+        out.push(ServiceJson {
+            name: s.name.clone(),
+            ty: match s.kind { .Service => "SERVICE", .Object => "VIRTUAL_OBJECT", .Workflow => "WORKFLOW" },
+            documentation: s.doc.clone(),
+            handlers: [handler_json(h) for h in s.handlers],
+        })
+    }
+    std.json.encode(ManifestJson { protocol_mode: "BIDI_STREAM", min_version, max_version, services: out })
+}
+
+/// The newest manifest version both sides know, or `.None` when `accept` names none of ours.
+fn manifest_version(accept: str) -> Option<str> {
+    if accept.is_empty() || accept.contains("*/*") { return .Some("${MANIFEST_PREFIX}2+json") }
+    for v in ["4", "3", "2"] {
+        let name = "${MANIFEST_PREFIX}${v}+json"
+        if accept.contains(name) { return .Some(name) }
+    }
+    .None
+}

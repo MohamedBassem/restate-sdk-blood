@@ -1,0 +1,8 @@
+namespace restate
+
+test "links the shared core" {
+    provide { Core } {
+        assert Core.min_protocol_version() == 5
+        assert Core.max_protocol_version() >= 7
+    }
+}

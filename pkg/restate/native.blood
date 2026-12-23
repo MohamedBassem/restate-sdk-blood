@@ -1,0 +1,137 @@
+/// The C ABI of `core/src/lib.rs`: Restate's `sdk-shared-core` state machine behind opaque handles.
+///
+/// Every op is `priv`, so nothing outside this package can reach a raw handle.
+namespace restate
+
+pub shareable extern service Core {
+    priv fn min_protocol_version() -> u32 = "rsb_min_protocol_version";
+    priv fn max_protocol_version() -> u32 = "rsb_max_protocol_version";
+    priv fn verify_identity(keys: [u8], headers: [u8], path: [u8]) -> i32 = "rsb_verify_identity";
+
+    priv fn vm_new(headers: [u8], mut status: i32) -> u64 = "rsb_vm_new";
+    priv fn vm_free(vm: u64) = "rsb_vm_free";
+    priv fn scratch_len(vm: u64) -> u64 = "rsb_scratch_len";
+    priv fn scratch_copy(vm: u64, mut dst: [u8]) = "rsb_scratch_copy";
+    priv fn response_head(vm: u64) -> i32 = "rsb_vm_response_head";
+
+    priv fn notify_input(vm: u64, bytes: [u8]) -> i32 = "rsb_vm_notify_input";
+    priv fn notify_input_closed(vm: u64) -> i32 = "rsb_vm_notify_input_closed";
+    priv fn notify_error(vm: u64, code: u32, message: [u8], has_delay: u32, delay_ms: u64) -> i32 = "rsb_vm_notify_error";
+    priv fn take_output(vm: u64) -> i32 = "rsb_vm_take_output";
+    priv fn is_ready(vm: u64, mut ready: u32) -> i32 = "rsb_vm_is_ready";
+
+    priv fn do_await(vm: u64, combinator: u32, handles: [u32], mut response: u32, mut run: u32) -> i32 = "rsb_vm_do_await";
+    priv fn is_completed(vm: u64, handle: u32, mut completed: u32) -> i32 = "rsb_vm_is_completed";
+    priv fn take_notification(vm: u64, handle: u32) -> i32 = "rsb_vm_take_notification";
+
+    priv fn sys_input(vm: u64) -> i32 = "rsb_vm_sys_input";
+    priv fn state_get(vm: u64, key: [u8], mut handle: u32) -> i32 = "rsb_vm_state_get";
+    priv fn state_keys(vm: u64, mut handle: u32) -> i32 = "rsb_vm_state_keys";
+    priv fn state_set(vm: u64, key: [u8], value: [u8]) -> i32 = "rsb_vm_state_set";
+    priv fn state_clear(vm: u64, key: [u8]) -> i32 = "rsb_vm_state_clear";
+    priv fn state_clear_all(vm: u64) -> i32 = "rsb_vm_state_clear_all";
+    priv fn sleep(vm: u64, name: [u8], now_ms: u64, wake_ms: u64, mut handle: u32) -> i32 = "rsb_vm_sleep";
+    priv fn call(vm: u64, target: [u8], input: [u8], mut id: u32, mut result: u32) -> i32 = "rsb_vm_call";
+    priv fn send(vm: u64, target: [u8], input: [u8], execute_at_ms: u64, mut id: u32) -> i32 = "rsb_vm_send";
+    priv fn awakeable(vm: u64, mut handle: u32) -> i32 = "rsb_vm_awakeable";
+    priv fn complete_awakeable(vm: u64, id: [u8], failure_code: u32, payload: [u8]) -> i32 = "rsb_vm_complete_awakeable";
+    priv fn promise_get(vm: u64, key: [u8], mut handle: u32) -> i32 = "rsb_vm_promise_get";
+    priv fn promise_peek(vm: u64, key: [u8], mut handle: u32) -> i32 = "rsb_vm_promise_peek";
+    priv fn promise_complete(vm: u64, key: [u8], failure_code: u32, payload: [u8], mut handle: u32) -> i32 = "rsb_vm_promise_complete";
+    priv fn cancel_invocation(vm: u64, id: [u8]) -> i32 = "rsb_vm_cancel_invocation";
+    priv fn attach_invocation(vm: u64, id: [u8], mut handle: u32) -> i32 = "rsb_vm_attach_invocation";
+    priv fn run(vm: u64, name: [u8], mut handle: u32) -> i32 = "rsb_vm_run";
+    priv fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32 = "rsb_vm_propose_run";
+    priv fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32 = "rsb_vm_write_output";
+    priv fn end(vm: u64) -> i32 = "rsb_vm_end";
+}
+
+/// What durable calls run on. Name it in the `needs` of your service's layer.
+///
+/// It keeps FFI out of your packages: only [[Runtime.Native]] touches [[Core]].
+pub shareable service Runtime {
+    priv fn min_protocol_version() -> u32;
+    priv fn max_protocol_version() -> u32;
+    priv fn verify_identity(keys: [u8], headers: [u8], path: [u8]) -> i32;
+
+    priv fn vm_new(headers: [u8], mut status: i32) -> u64;
+    priv fn vm_free(vm: u64);
+    priv fn scratch_len(vm: u64) -> u64;
+    priv fn scratch_copy(vm: u64, mut dst: [u8]);
+    priv fn response_head(vm: u64) -> i32;
+
+    priv fn notify_input(vm: u64, bytes: [u8]) -> i32;
+    priv fn notify_input_closed(vm: u64) -> i32;
+    priv fn notify_error(vm: u64, code: u32, message: [u8], has_delay: u32, delay_ms: u64) -> i32;
+    priv fn take_output(vm: u64) -> i32;
+    priv fn is_ready(vm: u64, mut ready: u32) -> i32;
+
+    priv fn do_await(vm: u64, combinator: u32, handles: [u32], mut response: u32, mut run: u32) -> i32;
+    priv fn is_completed(vm: u64, handle: u32, mut completed: u32) -> i32;
+    priv fn take_notification(vm: u64, handle: u32) -> i32;
+
+    priv fn sys_input(vm: u64) -> i32;
+    priv fn state_get(vm: u64, key: [u8], mut handle: u32) -> i32;
+    priv fn state_keys(vm: u64, mut handle: u32) -> i32;
+    priv fn state_set(vm: u64, key: [u8], value: [u8]) -> i32;
+    priv fn state_clear(vm: u64, key: [u8]) -> i32;
+    priv fn state_clear_all(vm: u64) -> i32;
+    priv fn sleep(vm: u64, name: [u8], now_ms: u64, wake_ms: u64, mut handle: u32) -> i32;
+    priv fn call(vm: u64, target: [u8], input: [u8], mut id: u32, mut result: u32) -> i32;
+    priv fn send(vm: u64, target: [u8], input: [u8], execute_at_ms: u64, mut id: u32) -> i32;
+    priv fn awakeable(vm: u64, mut handle: u32) -> i32;
+    priv fn complete_awakeable(vm: u64, id: [u8], failure_code: u32, payload: [u8]) -> i32;
+    priv fn promise_get(vm: u64, key: [u8], mut handle: u32) -> i32;
+    priv fn promise_peek(vm: u64, key: [u8], mut handle: u32) -> i32;
+    priv fn promise_complete(vm: u64, key: [u8], failure_code: u32, payload: [u8], mut handle: u32) -> i32;
+    priv fn cancel_invocation(vm: u64, id: [u8]) -> i32;
+    priv fn attach_invocation(vm: u64, id: [u8], mut handle: u32) -> i32;
+    priv fn run(vm: u64, name: [u8], mut handle: u32) -> i32;
+    priv fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32;
+    priv fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32;
+    priv fn end(vm: u64) -> i32;
+
+    priv fn wall_ms() -> u64;
+    priv fn monotonic_ms() -> u64;
+}
+
+pub layer restate.Runtime.Native: Runtime needs { Core, std.sys.Clock } {
+    fn min_protocol_version() -> u32 { Core.min_protocol_version() }
+    fn max_protocol_version() -> u32 { Core.max_protocol_version() }
+    fn verify_identity(keys: [u8], headers: [u8], path: [u8]) -> i32 { Core.verify_identity(keys, headers, path) }
+    fn vm_new(headers: [u8], mut status: i32) -> u64 { Core.vm_new(headers, mut status) }
+    fn vm_free(vm: u64) { Core.vm_free(vm) }
+    fn scratch_len(vm: u64) -> u64 { Core.scratch_len(vm) }
+    fn scratch_copy(vm: u64, mut dst: [u8]) { Core.scratch_copy(vm, mut dst) }
+    fn response_head(vm: u64) -> i32 { Core.response_head(vm) }
+    fn notify_input(vm: u64, bytes: [u8]) -> i32 { Core.notify_input(vm, bytes) }
+    fn notify_input_closed(vm: u64) -> i32 { Core.notify_input_closed(vm) }
+    fn notify_error(vm: u64, code: u32, message: [u8], has_delay: u32, delay_ms: u64) -> i32 { Core.notify_error(vm, code, message, has_delay, delay_ms) }
+    fn take_output(vm: u64) -> i32 { Core.take_output(vm) }
+    fn is_ready(vm: u64, mut ready: u32) -> i32 { Core.is_ready(vm, mut ready) }
+    fn do_await(vm: u64, combinator: u32, handles: [u32], mut response: u32, mut run: u32) -> i32 { Core.do_await(vm, combinator, handles, mut response, mut run) }
+    fn is_completed(vm: u64, handle: u32, mut completed: u32) -> i32 { Core.is_completed(vm, handle, mut completed) }
+    fn take_notification(vm: u64, handle: u32) -> i32 { Core.take_notification(vm, handle) }
+    fn sys_input(vm: u64) -> i32 { Core.sys_input(vm) }
+    fn state_get(vm: u64, key: [u8], mut handle: u32) -> i32 { Core.state_get(vm, key, mut handle) }
+    fn state_keys(vm: u64, mut handle: u32) -> i32 { Core.state_keys(vm, mut handle) }
+    fn state_set(vm: u64, key: [u8], value: [u8]) -> i32 { Core.state_set(vm, key, value) }
+    fn state_clear(vm: u64, key: [u8]) -> i32 { Core.state_clear(vm, key) }
+    fn state_clear_all(vm: u64) -> i32 { Core.state_clear_all(vm) }
+    fn sleep(vm: u64, name: [u8], now_ms: u64, wake_ms: u64, mut handle: u32) -> i32 { Core.sleep(vm, name, now_ms, wake_ms, mut handle) }
+    fn call(vm: u64, target: [u8], input: [u8], mut id: u32, mut result: u32) -> i32 { Core.call(vm, target, input, mut id, mut result) }
+    fn send(vm: u64, target: [u8], input: [u8], execute_at_ms: u64, mut id: u32) -> i32 { Core.send(vm, target, input, execute_at_ms, mut id) }
+    fn awakeable(vm: u64, mut handle: u32) -> i32 { Core.awakeable(vm, mut handle) }
+    fn complete_awakeable(vm: u64, id: [u8], failure_code: u32, payload: [u8]) -> i32 { Core.complete_awakeable(vm, id, failure_code, payload) }
+    fn promise_get(vm: u64, key: [u8], mut handle: u32) -> i32 { Core.promise_get(vm, key, mut handle) }
+    fn promise_peek(vm: u64, key: [u8], mut handle: u32) -> i32 { Core.promise_peek(vm, key, mut handle) }
+    fn promise_complete(vm: u64, key: [u8], failure_code: u32, payload: [u8], mut handle: u32) -> i32 { Core.promise_complete(vm, key, failure_code, payload, mut handle) }
+    fn cancel_invocation(vm: u64, id: [u8]) -> i32 { Core.cancel_invocation(vm, id) }
+    fn attach_invocation(vm: u64, id: [u8], mut handle: u32) -> i32 { Core.attach_invocation(vm, id, mut handle) }
+    fn run(vm: u64, name: [u8], mut handle: u32) -> i32 { Core.run(vm, name, mut handle) }
+    fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32 { Core.propose_run(vm, handle, kind, code, payload, attempt_ms, policy) }
+    fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32 { Core.write_output(vm, failure_code, payload) }
+    fn end(vm: u64) -> i32 { Core.end(vm) }
+    fn wall_ms() -> u64 { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+    fn monotonic_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+}

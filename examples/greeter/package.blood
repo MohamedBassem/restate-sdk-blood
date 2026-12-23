@@ -1,0 +1,7 @@
+Package {
+    name: "greeter"
+    entry: "greeter.main"
+    deps: [
+        Dep { name: "restate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

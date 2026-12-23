@@ -1,0 +1,21 @@
+[package]
+name = "restate-blood-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "C ABI over restate-sdk-shared-core, consumed by the Blood SDK"
+publish = false
+
+[lib]
+# rlib is only for the crate's own tests.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+restate-sdk-shared-core = { version = "=9.0.0", features = ["request_identity", "rust_crypto", "sha2_random_seed"] }
+
+[profile.release]
+# The shim turns panics into error statuses, so it needs unwinding.
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

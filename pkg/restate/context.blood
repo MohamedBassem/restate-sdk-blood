@@ -1,0 +1,453 @@
+/// Durable calls. Each one is journaled by Restate, so a retried handler gets the recorded result
+/// back instead of doing the work again.
+namespace restate
+
+/// The handler's link to its invocation. Handlers receive it as `mut ctx: restate.Context`.
+pub linear struct Context {
+    priv vm: Vm,
+    priv inlet: std.sync.Channel<Inbound>,
+    priv outlet: Outlet,
+    priv id: str = "",
+    priv key: str = "",
+    priv headers: Vec<Header> = [],
+    priv idempotency_key: Option<str> = .None,
+    priv rng: std.rand.Rng = std.rand.seeded(0),
+}
+
+// ── The invocation ──────────────────────────────────────────────────────────────────────────
+
+/// The invocation id, such as `inv_1a2b...`.
+pub fn Context.invocation_id(ctx: Context) -> str { ctx.id.clone() }
+
+/// The virtual object's or workflow's key; empty in a plain service.
+pub fn Context.key(ctx: Context) -> str { ctx.key.clone() }
+
+/// The headers the caller sent.
+pub fn Context.headers(ctx: Context) -> [Header] { ctx.headers }
+
+/// The first header called `name`, which is lowercase.
+pub fn Context.header(ctx: Context, name: str) -> Option<str> {
+    for h in ctx.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+pub fn Context.idempotency_key(ctx: Context) -> Option<str> { ctx.idempotency_key.clone() }
+
+/// Random numbers seeded by the invocation, so a retry draws the same ones. Not for secrets.
+pub fn Context.random_u64(mut ctx: Context) -> u64 { ctx.rng.next() }
+
+/// A version 4 UUID from the same seeded stream as [[Context.random_u64]].
+pub fn Context.random_uuid(mut ctx: Context) -> str {
+    let hi = (ctx.rng.next() & 0xffff_ffff_ffff_0fffu64) | 0x4000u64
+    let lo = (ctx.rng.next() & 0x3fff_ffff_ffff_ffffu64) | 0x8000_0000_0000_0000u64
+    let hex = std.bytes.Writer.with_capacity(32)
+    hex.push_hex(hi, 16, std.enc.Case.Lower)
+    hex.push_hex(lo, 16, std.enc.Case.Lower)
+    let s = std.text.from_utf8_lossy(hex.view_of())
+    "${s[0..8]}-${s[8..12]}-${s[12..16]}-${s[16..20]}-${s[20..32]}"
+}
+
+// ── Futures ─────────────────────────────────────────────────────────────────────────────────
+
+/// A durable operation in flight, decoding to `T`. Pass it to [[Context.wait]], or combine several
+/// with [[Context.wait_any]] and [[Context.wait_all]].
+pub struct Future<T> {
+    priv handle: u32,
+    priv shape: Option<T>,
+}
+
+priv fn Future.of<T>(handle: u32) -> Future<T> { Future { handle, shape: .None } }
+
+/// The untyped handle [[Context.wait_any]] and [[Context.wait_all]] take.
+pub fn Future.handle<T>(f: Future<T>) -> Handle { Handle { raw: f.handle } }
+
+@derive(Copy, Eq)
+pub struct Handle { priv raw: u32 }
+
+/// A durable timer started by [[Context.timer]].
+@derive(Copy)
+pub struct Timer { priv handle: u32 }
+
+pub fn Timer.handle(t: Timer) -> Handle { Handle { raw: t.handle } }
+
+/// Sends what the state machine queued.
+fn Context.flush(ctx: Context) needs { Runtime } {
+    let bytes = ctx.vm.take_output()
+    if bytes.len() > 0 { ctx.outlet.send(.Data { bytes }) }
+}
+
+/// Feeds the state machine one message from the runtime, waiting for it.
+fn Context.pump(ctx: Context) needs { Runtime } fails { Error } {
+    let got = try { Option.Some(ctx.inlet.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    match got {
+        .Some(Inbound.Data { bytes }) => ok(Runtime.notify_input(ctx.vm.raw, bytes))?,
+        .Some(Inbound.End) => ok(Runtime.notify_input_closed(ctx.vm.raw))?,
+        .None => fail Error.AttemptEnded,
+    }
+}
+
+/// Drives the state machine until the combination resolves, or until it asks for a run.
+priv fn Context.drive(ctx: Context, combinator: Combinator, handles: [u32]) -> Option<u32> needs { Runtime } fails { Error } {
+    loop {
+        match ctx.vm.step(combinator, handles)? {
+            .Completed => break .None,
+            .ExecuteRun { handle } => break .Some(handle),
+            .Cancelled => fail Error.Terminal { code: CANCELLED, message: "cancelled" },
+            .NeedInput => {
+                ctx.flush()
+                ctx.pump()?
+            },
+        }
+    }
+}
+
+priv fn Context.outcome(ctx: Context, handle: u32) -> Outcome needs { Runtime } fails { Error } {
+    let _ = ctx.drive(.FirstCompleted, [handle])?
+    match ctx.vm.take(handle)? {
+        .Some(Outcome.Failure { code, message }) => fail Error.Terminal { code, message },
+        .Some(got) => got,
+        .None => fail Error.Terminal { code: 500u16, message: "this future was already consumed" },
+    }
+}
+
+priv fn decode<T: std.Json>(bytes: [u8]) -> T fails { Error } {
+    try { std.json.decode_bytes<T>(bytes)? } catch {
+        bad => fail Error.Terminal { code: 400u16, message: "cannot decode JSON: ${bad.format()}" }
+    }
+}
+
+priv fn decode_outcome<T: std.Json>(move got: Outcome) -> T fails { Error } {
+    match move got {
+        .Success { bytes } => decode<T>(bytes)?,
+        // Empty decodes as `null`, which suits `Option<T>`.
+        _ => decode<T>(b"null")?,
+    }
+}
+
+/// Waits for `f` and returns its value; a failed operation fails `.Terminal`.
+pub fn Context.wait<T: std.Json>(mut ctx: Context, move f: Future<T>) -> T needs { Runtime } fails { Error } {
+    decode_outcome<T>(ctx.outcome(f.handle)?)?
+}
+
+/// [[Context.wait]] for a handler that returns nothing.
+pub fn Context.wait_unit(mut ctx: Context, move f: Future<()>) needs { Runtime } fails { Error } {
+    let _ = ctx.outcome(f.handle)?
+}
+
+pub fn Context.wait_timer(mut ctx: Context, t: Timer) needs { Runtime } fails { Error } {
+    let _ = ctx.outcome(t.handle)?
+}
+
+/// Waits until any of `handles` completes and returns the index of the first that did.
+/// Its value is still there for [[Context.wait]].
+pub fn Context.wait_any(mut ctx: Context, handles: [Handle]) -> u64
+    needs { Runtime } fails { Error } requires handles.len() > 0 {
+    let raw = [h.raw for h in handles]
+    let _ = ctx.drive(.FirstCompleted, raw)?
+    for i in 0..raw.len() {
+        let done: u32 = 0
+        ok(Runtime.is_completed(ctx.vm.raw, raw[i], mut done))?
+        if done != 0 { return i }
+    }
+    fail Error.AttemptEnded
+}
+
+/// Waits until every one of `handles` completes, failed or not.
+pub fn Context.wait_all(mut ctx: Context, handles: [Handle]) needs { Runtime } fails { Error } {
+    if handles.len() == 0 { return }
+    let raw = [h.raw for h in handles]
+    let _ = ctx.drive(.AllCompleted, raw)?
+}
+
+// ── Timers ──────────────────────────────────────────────────────────────────────────────────
+
+/// Starts a timer that survives restarts.
+pub fn Context.timer(mut ctx: Context, d: std.time.Duration) -> Timer needs { Runtime } fails { Error } {
+    let now = Runtime.wall_ms()
+    let handle: u32 = 0
+    let wake = now + (std.num.max<i64>(d.ns, 0) / 1_000_000).to_u64()
+    ok(Runtime.sleep(ctx.vm.raw, "", now, wake, mut handle))?
+    Timer { handle }
+}
+
+/// Sleeps durably: the invocation suspends rather than hold a connection for long.
+pub fn Context.sleep(mut ctx: Context, d: std.time.Duration) needs { Runtime } fails { Error } {
+    let t = ctx.timer(d)?
+    ctx.wait_timer(t)?
+}
+
+// ── State ───────────────────────────────────────────────────────────────────────────────────
+
+/// The object's value under `key`, or `.None` when it was never set.
+pub fn Context.get<T: std.Json>(mut ctx: Context, key: str) -> Option<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.state_get(ctx.vm.raw, key, mut handle))?
+    match ctx.outcome(handle)? {
+        .Success { bytes } => .Some(decode<T>(bytes)?),
+        _ => .None,
+    }
+}
+
+pub fn Context.set<T: std.Json>(mut ctx: Context, key: str, value: T) needs { Runtime } fails { Error } {
+    ok(Runtime.state_set(ctx.vm.raw, key, std.json.encode<T>(value)))?
+}
+
+pub fn Context.clear(mut ctx: Context, key: str) needs { Runtime } fails { Error } {
+    ok(Runtime.state_clear(ctx.vm.raw, key))?
+}
+
+pub fn Context.clear_all(mut ctx: Context) needs { Runtime } fails { Error } {
+    ok(Runtime.state_clear_all(ctx.vm.raw))?
+}
+
+pub fn Context.state_keys(mut ctx: Context) -> Vec<str> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.state_keys(ctx.vm.raw, mut handle))?
+    match ctx.outcome(handle)? {
+        .StateKeys { keys } => keys,
+        _ => [],
+    }
+}
+
+// ── Calls ───────────────────────────────────────────────────────────────────────────────────
+
+/// Which handler to call, and how.
+pub struct Target {
+    pub service: str,
+    pub handler: str,
+    /// Required for a virtual object or workflow, absent for a service.
+    pub key: Option<str> = .None,
+    pub idempotency_key: Option<str> = .None,
+    pub headers: Vec<Header> = [],
+}
+
+pub fn Target.service(service: str, handler: str) -> Target {
+    Target { service: service.clone(), handler: handler.clone() }
+}
+
+pub fn Target.object(service: str, key: str, handler: str) -> Target {
+    Target { service: service.clone(), handler: handler.clone(), key: .Some(key.clone()) }
+}
+
+pub fn Target.with_idempotency_key(move t: Target, key: str) -> Target {
+    Target { idempotency_key: .Some(key.clone()), ..t }
+}
+
+pub fn Target.with_header(move t: Target, name: str, value: str) -> Target {
+    t.headers.push(Header { name: name.clone(), value: value.clone() })
+    t
+}
+
+priv fn Target.encode(t: Target) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_str(mut out, t.service)
+    put_str(mut out, t.handler)
+    put_opt_str(mut out, t.key)
+    put_opt_str(mut out, t.idempotency_key)
+    // Scope and limit key.
+    put_opt_str(mut out, .None)
+    put_opt_str(mut out, .None)
+    put_headers(mut out, t.headers)
+    out
+}
+
+/// A request in flight, whose callee has an invocation id of its own.
+pub struct Call<O> {
+    id: u32,
+    pub response: Future<O>,
+}
+
+/// Calls a handler with encoded input. Generated clients and [[Context.call]] build on it.
+pub fn Context.start_call_raw<O>(mut ctx: Context, target: Target, input: [u8]) -> Call<O> needs { Runtime } fails { Error } {
+    let id: u32 = 0
+    let result: u32 = 0
+    ok(Runtime.call(ctx.vm.raw, target.encode(), input, mut id, mut result))?
+    Call { id, response: Future.of<O>(result) }
+}
+
+/// Starts a request without waiting for its response.
+pub fn Context.start_call<I: std.Json, O>(mut ctx: Context, target: Target, input: I) -> Call<O> needs { Runtime } fails { Error } {
+    ctx.start_call_raw<O>(target, std.json.encode<I>(input))?
+}
+
+/// Calls a handler and waits for its response.
+pub fn Context.call<I: std.Json, O: std.Json>(mut ctx: Context, target: Target, input: I) -> O needs { Runtime } fails { Error } {
+    let c = ctx.start_call<I, O>(target, input)?
+    let Call { response, .. } = move c
+    ctx.wait<O>(move response)?
+}
+
+/// Sends a one-way message with encoded input, delivered after `delay`.
+pub fn Context.send_raw(mut ctx: Context, target: Target, input: [u8], delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
+    let at: u64 = if delay.ns > 0 { Runtime.wall_ms() + (delay.ns / 1_000_000).to_u64() } else { 0 }
+    let id: u32 = 0
+    ok(Runtime.send(ctx.vm.raw, target.encode(), input, at, mut id))?
+    Invocation { id }
+}
+
+/// Sends a one-way message: the callee runs on its own and nobody waits for it.
+pub fn Context.send<I: std.Json>(mut ctx: Context, target: Target, input: I) -> Invocation needs { Runtime } fails { Error } {
+    ctx.send_raw(target, std.json.encode<I>(input), std.time.Duration { ns: 0 })?
+}
+
+/// [[Context.send]], delivered after `delay`.
+pub fn Context.send_after<I: std.Json>(mut ctx: Context, target: Target, input: I, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
+    ctx.send_raw(target, std.json.encode<I>(input), delay)?
+}
+
+/// Another invocation this one started.
+@derive(Copy)
+pub struct Invocation { priv id: u32 }
+
+pub fn Call.invocation<O>(c: Call<O>) -> Invocation { Invocation { id: c.id } }
+
+/// The started invocation's id, for [[Context.cancel]] or [[Context.attach]].
+pub fn Context.id_of(mut ctx: Context, i: Invocation) -> str needs { Runtime } fails { Error } {
+    match ctx.outcome(i.id)? {
+        .InvocationId { id } => id,
+        _ => fail Error.terminal("the runtime sent no invocation id"),
+    }
+}
+
+pub fn Context.cancel(mut ctx: Context, invocation_id: str) needs { Runtime } fails { Error } {
+    ok(Runtime.cancel_invocation(ctx.vm.raw, invocation_id))?
+}
+
+/// The eventual result of an invocation that is already running.
+pub fn Context.attach<O>(mut ctx: Context, invocation_id: str) -> Future<O> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.attach_invocation(ctx.vm.raw, invocation_id, mut handle))?
+    Future.of<O>(handle)
+}
+
+// ── Side effects ────────────────────────────────────────────────────────────────────────────
+
+/// How [[Context.run_result_with]] retries a closure that fails `.Retryable`. Once the limits are reached,
+/// the run fails `.Terminal`. With neither limit it retries forever.
+@derive(Copy)
+pub struct RetryPolicy {
+    pub initial_interval_ms: u64 = 50,
+    pub factor: f32 = 2.0,
+    pub max_interval_ms: Option<u64> = .Some(10_000),
+    pub max_attempts: Option<u32> = .None,
+    pub max_duration_ms: Option<u64> = .None,
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy { RetryPolicy {} }
+
+/// The default policy, giving up after `n` attempts.
+pub fn RetryPolicy.attempts(n: u32) -> RetryPolicy { RetryPolicy { max_attempts: .Some(n) } }
+
+priv fn put_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => { out.push_byte(1u8); out.push_u64_le(n) },
+        .None => out.push_byte(0u8),
+    }
+}
+
+priv fn RetryPolicy.encode(p: RetryPolicy) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2u8)
+    out.push_u64_le(p.initial_interval_ms)
+    out.push_u32_le(p.factor.to_bits())
+    put_opt_u64(mut out, p.max_interval_ms)
+    match p.max_attempts {
+        .Some(n) => { out.push_byte(1u8); out.push_u32_le(n) },
+        .None => out.push_byte(0u8),
+    }
+    put_opt_u64(mut out, p.max_duration_ms)
+    out
+}
+
+/// Runs `body` and journals its result: use it for anything non-deterministic that can't fail, like
+/// reading the clock. `body` runs again only if the process dies before the result is journaled.
+pub fn Context.run<T: std.Json>(mut ctx: Context, name: str, body: () -> T from { body }) -> T
+    needs { Runtime } fails { Error } {
+    ctx.run_result<T>(name) { Result<T, Error>.Ok { value: body() } }?
+}
+
+/// [[Context.run]] for work that can fail, like an HTTP request: `ctx.run_result("charge") { try charge(card) }`.
+/// A `.Terminal` failure is journaled and raised here; a `.Retryable` one runs `body` again, forever.
+pub fn Context.run_result<T: std.Json>(mut ctx: Context, name: str, body: () -> Result<T, Error> from { body }) -> T
+    needs { Runtime } fails { Error } {
+    ctx.run_result_with<T>(name, RetryPolicy.default(), body)?
+}
+
+/// [[Context.run_result]] under an explicit retry policy. When it gives up, the last failure becomes
+/// `.Terminal`.
+pub fn Context.run_result_with<T: std.Json>(mut ctx: Context, name: str, policy: RetryPolicy, body: () -> Result<T, Error> from { body }) -> T
+    needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.run(ctx.vm.raw, name, mut handle))?
+    // On replay the result is already there and `drive` never asks for the run.
+    if ctx.drive(.FirstCompleted, [handle])? is .Some(_) {
+        ctx.flush()
+        let started = Runtime.monotonic_ms()
+        let got = body()
+        let elapsed_ms = Runtime.monotonic_ms() - started
+        let (kind, code, payload): (u32, u32, str) = match got {
+            .Ok(value) => (0, 0, std.json.encode<T>(value)),
+            .Err(Error.Terminal { code, message }) => (1, code.to_u32(), message.clone()),
+            .Err(Error.Retryable { message, .. }) => (2, 500, message.clone()),
+            .Err(Error.AttemptEnded) => fail Error.AttemptEnded,
+        }
+        ok(Runtime.propose_run(ctx.vm.raw, handle, kind, code, payload, elapsed_ms, policy.encode()))?
+    }
+    decode_outcome<T>(ctx.outcome(handle)?)?
+}
+
+// ── Awakeables and promises ─────────────────────────────────────────────────────────────────
+
+/// A result that something outside Restate delivers, addressed by `id`.
+pub struct Awakeable<T> {
+    pub id: str,
+    pub result: Future<T>,
+}
+
+/// Creates an awakeable. Hand its `id` to the outside world, then [[Context.wait]] on `result`.
+pub fn Context.awakeable<T>(mut ctx: Context) -> Awakeable<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.awakeable(ctx.vm.raw, mut handle))?
+    Awakeable { id: std.text.from_utf8_lossy(ctx.vm.scratch()), result: Future.of<T>(handle) }
+}
+
+pub fn Context.resolve_awakeable<T: std.Json>(mut ctx: Context, id: str, value: T) needs { Runtime } fails { Error } {
+    ok(Runtime.complete_awakeable(ctx.vm.raw, id, 0, std.json.encode<T>(value)))?
+}
+
+/// Fails the awakeable: whoever waits on it gets a `.Terminal`.
+pub fn Context.reject_awakeable(mut ctx: Context, id: str, reason: str) needs { Runtime } fails { Error } {
+    ok(Runtime.complete_awakeable(ctx.vm.raw, id, 500, reason))?
+}
+
+/// The workflow's durable promise under `name`, once some handler completes it.
+pub fn Context.promise<T>(mut ctx: Context, name: str) -> Future<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.promise_get(ctx.vm.raw, name, mut handle))?
+    Future.of<T>(handle)
+}
+
+/// The promise's value right now, or `.None` while it is pending.
+pub fn Context.peek_promise<T: std.Json>(mut ctx: Context, name: str) -> Option<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.promise_peek(ctx.vm.raw, name, mut handle))?
+    match ctx.outcome(handle)? {
+        .Success { bytes } => .Some(decode<T>(bytes)?),
+        _ => .None,
+    }
+}
+
+priv fn Context.complete_promise(mut ctx: Context, name: str, failure_code: u32, payload: [u8]) needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ok(Runtime.promise_complete(ctx.vm.raw, name, failure_code, payload, mut handle))?
+    let _ = ctx.outcome(handle)?
+}
+
+/// Completes the promise; fails `.Terminal` when it already was.
+pub fn Context.resolve_promise<T: std.Json>(mut ctx: Context, name: str, value: T) needs { Runtime } fails { Error } {
+    ctx.complete_promise(name, 0, std.json.encode<T>(value))?
+}
+
+pub fn Context.reject_promise(mut ctx: Context, name: str, reason: str) needs { Runtime } fails { Error } {
+    ctx.complete_promise(name, 500, reason)?
+}

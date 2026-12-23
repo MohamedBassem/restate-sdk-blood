@@ -1,0 +1,253 @@
+/// The services `scripts/e2e.py` drives against a real Restate server: at least one handler per
+/// durable operation.
+namespace e2e
+
+@derive(std.Json)
+pub struct Pair { left: str, right: Vec<i64>, note: Option<str> }
+
+@derive(restate.Service)
+@restate.name(is: "Suite")
+pub shareable service Suite {
+    fn echo(mut ctx: restate.Context, p: Pair) -> Pair fails { restate.Error };
+    fn nothing(mut ctx: restate.Context) fails { restate.Error };
+    @restate.name(is: "renamedHandler")
+    fn renamed(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn blob(mut ctx: restate.Context, text: str) -> str fails { restate.Error };
+    fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
+    fn terminal(mut ctx: restate.Context) -> str fails { restate.Error };
+    /// Fails `n` times with a retryable error, then returns how many attempts ran.
+    fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
+    fn flaky_run(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error };
+    fn run_gives_up(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn run_terminal(mut ctx: restate.Context) -> str fails { restate.Error };
+    /// The side effect must run once, though the sleep suspends and replays the handler.
+    fn run_once(mut ctx: restate.Context) -> u64 fails { restate.Error };
+    fn deterministic(mut ctx: restate.Context) -> bool fails { restate.Error };
+    fn fan_out(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error };
+    fn race(mut ctx: restate.Context) -> u64 fails { restate.Error };
+    fn catches(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn call_unit(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error };
+    fn send_later(mut ctx: restate.Context, key: str) -> str fails { restate.Error };
+    fn cancels(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn attaches(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn idempotent(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error };
+    fn awakeable(mut ctx: restate.Context, key: str) -> str fails { restate.Error };
+    fn rejected(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn headers(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn resolve(mut ctx: restate.Context, id: str) fails { restate.Error };
+}
+
+@derive(restate.Object)
+pub shareable service Store {
+    fn add(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error };
+    fn put(mut ctx: restate.Context, v: str) fails { restate.Error };
+    @restate.shared
+    fn get(mut ctx: restate.Context) -> Option<str> fails { restate.Error };
+    @restate.shared
+    fn count(mut ctx: restate.Context) -> i64 fails { restate.Error };
+    fn keys(mut ctx: restate.Context) -> Vec<str> fails { restate.Error };
+    fn wipe(mut ctx: restate.Context) fails { restate.Error };
+    @restate.shared
+    fn key_is(mut ctx: restate.Context) -> str fails { restate.Error };
+}
+
+@derive(restate.Workflow)
+pub shareable service Approval {
+    fn run(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn approve(mut ctx: restate.Context, by: str) fails { restate.Error };
+    fn refuse(mut ctx: restate.Context, why: str) fails { restate.Error };
+    fn peek(mut ctx: restate.Context) -> Option<str> fails { restate.Error };
+}
+
+/// Counts what really ran, outside of Restate.
+pub shareable service Tally { fn next(name: str) -> u64; }
+
+layer Tally.Live(move counts: std.sync.Mutex<std.Map<str, u64>>): Tally {
+    fn next(name: str) -> u64 {
+        counts.with { mut m =>
+            let n = (m.get(name) ?? 0) + 1
+            m.insert(name.clone(), n)
+            n
+        }
+    }
+}
+
+// Blood 0.0.19 refuses closures in a layer op that returns `str`, so these two live outside theirs.
+fn gives_up(mut ctx: restate.Context) -> str needs { restate.Runtime } fails { restate.Error } {
+    let policy = restate.RetryPolicy { initial_interval_ms: 10, max_attempts: .Some(3) }
+    try {
+        ctx.run_result_with<str>("hopeless", policy) { Result<str, restate.Error>.Err(restate.Error.retryable("always")) }?
+    } catch {
+        restate.Error.Terminal { message, .. } => "gave up: ${message}",
+        _ => ?,
+    }
+}
+fn declined(mut ctx: restate.Context) -> str needs { restate.Runtime } fails { restate.Error } {
+    ctx.run_result<str>("declined") {
+        Result<str, restate.Error>.Err(restate.Error.Terminal { code: 402u16, message: "card declined" })
+    }?
+}
+
+layer Suite.Live: Suite needs { restate.Runtime, Tally } {
+    fn echo(mut _ctx: restate.Context, p: Pair) -> Pair fails { restate.Error } { p.clone() }
+    fn nothing(mut _ctx: restate.Context) fails { restate.Error } {}
+    fn renamed(mut _ctx: restate.Context) -> str fails { restate.Error } { "ok" }
+    fn blob(mut ctx: restate.Context, text: str) -> str fails { restate.Error } {
+        Store.Client.put(mut ctx, "blob", text)?
+        Store.Client.get(mut ctx, "blob")? ?? ""
+    }
+    fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } {
+        ctx.sleep(std.time.millis(ms))?
+        "rested"
+    }
+    fn terminal(mut _ctx: restate.Context) -> str fails { restate.Error } {
+        fail restate.Error.Terminal { code: 418u16, message: "I'm a teapot" }
+    }
+    fn flaky(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error } {
+        let attempt = Tally.next(ctx.invocation_id())
+        if attempt <= n { fail restate.Error.Retryable { message: "not yet", after_ms: .Some(10) } }
+        attempt
+    }
+    fn flaky_run(mut ctx: restate.Context, n: u64) -> u64 fails { restate.Error } {
+        let id = ctx.invocation_id()
+        let policy = restate.RetryPolicy { initial_interval_ms: 10 }
+        ctx.run_result_with<u64>("flaky", policy) {
+            let attempt = Tally.next(id)
+            if attempt <= n { Result<u64, restate.Error>.Err(restate.Error.retryable("not yet")) } else { .Ok(attempt) }
+        }?
+    }
+    fn run_gives_up(mut ctx: restate.Context) -> str fails { restate.Error } { gives_up(mut ctx)? }
+    fn run_terminal(mut ctx: restate.Context) -> str fails { restate.Error } { declined(mut ctx)? }
+    fn run_once(mut ctx: restate.Context) -> u64 fails { restate.Error } {
+        let id = ctx.invocation_id()
+        let first = ctx.run<u64>("tally") { Tally.next(id) }?
+        ctx.sleep(std.time.millis(1500))?
+        let attempts = Tally.next("${id}/attempts")
+        if attempts < 2 { fail restate.Error.retryable("make it replay") }
+        first
+    }
+    fn deterministic(mut ctx: restate.Context) -> bool fails { restate.Error } {
+        let id = ctx.random_uuid()
+        let n = ctx.random_u64()
+        let seen = ctx.run<str>("seen") { "${id}/${n}" }?
+        ctx.sleep(std.time.millis(1200))?
+        if Tally.next(ctx.invocation_id()) < 2 { fail restate.Error.retryable("make it replay") }
+        seen == "${id}/${n}" && id.len() == 36
+    }
+    fn fan_out(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error } {
+        let calls: Vec<restate.Call<i64>> = []
+        for i in 0..n { calls.push(Store.Start.add(mut ctx, "fan-${ctx.invocation_id()}-${i}", i)?) }
+        let handles: Vec<restate.Handle> = [c.response.handle() for c in calls]
+        ctx.wait_all(handles)?
+        let sum: i64 = 0
+        for c in move calls {
+            let response = c.response
+            sum += ctx.wait<i64>(move response)?
+        }
+        sum
+    }
+    fn race(mut ctx: restate.Context) -> u64 fails { restate.Error } {
+        let slow = ctx.timer(std.time.seconds(60))?
+        let fast = ctx.timer(std.time.millis(50))?
+        ctx.wait_any([slow.handle(), fast.handle()])?
+    }
+    fn catches(mut ctx: restate.Context) -> str fails { restate.Error } {
+        let got = try Suite.Client.terminal(mut ctx)
+        match got {
+            .Ok(v) => v,
+            .Err(restate.Error.Terminal { code, message }) => "${code} ${message}",
+            .Err(e) => fail e,
+        }
+    }
+    fn call_unit(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error } {
+        let _ = Store.Client.add(mut ctx, key, 7)?
+        Store.Client.wipe(mut ctx, key)?
+        Store.Client.count(mut ctx, key)?
+    }
+    fn send_later(mut ctx: restate.Context, key: str) -> str fails { restate.Error } {
+        let _ = Store.Send.add(mut ctx, key, 1)?
+        let sent = ctx.send_after<i64>(Store.Target.add(key), 10, std.time.millis(1000))?
+        ctx.id_of(sent)?
+    }
+    fn cancels(mut ctx: restate.Context) -> str fails { restate.Error } {
+        let c = Suite.Start.nap(mut ctx, 600_000)?
+        let id = ctx.id_of(c.invocation())?
+        ctx.cancel(id)?
+        let response = c.response
+        let got = try ctx.wait<str>(move response)
+        match got {
+            .Ok(v) => v,
+            .Err(restate.Error.Terminal { code, message }) => "${code} ${message}",
+            .Err(e) => fail e,
+        }
+    }
+    fn attaches(mut ctx: restate.Context) -> str fails { restate.Error } {
+        let sent = Suite.Send.nap(mut ctx, 100)?
+        let id = ctx.id_of(sent)?
+        let result = ctx.attach<str>(id)?
+        ctx.wait(move result)?
+    }
+    fn idempotent(mut ctx: restate.Context, key: str) -> i64 fails { restate.Error } {
+        let target = Store.Target.add(key).with_idempotency_key("only-once")
+        let first = ctx.call<i64, i64>(target, 5)?
+        let second = ctx.call<i64, i64>(target, 5)?
+        first + second
+    }
+    fn awakeable(mut ctx: restate.Context, key: str) -> str fails { restate.Error } {
+        let a = ctx.awakeable<str>()?
+        Store.Client.put(mut ctx, key, a.id)?
+        let result = a.result
+        ctx.wait(move result)?
+    }
+    fn rejected(mut ctx: restate.Context) -> str fails { restate.Error } {
+        let a = ctx.awakeable<str>()?
+        ctx.reject_awakeable(a.id, "nope")?
+        let result = a.result
+        ctx.wait(move result)?
+    }
+    fn headers(mut ctx: restate.Context) -> str fails { restate.Error } {
+        ctx.header("x-test") ?? "none"
+    }
+    fn resolve(mut ctx: restate.Context, id: str) fails { restate.Error } { ctx.resolve_awakeable(id, "from a handler")? }
+}
+
+layer Store.Live: Store needs { restate.Runtime } {
+    fn add(mut ctx: restate.Context, n: i64) -> i64 fails { restate.Error } {
+        let next = (ctx.get<i64>("n")? ?? 0) + n
+        ctx.set("n", next)?
+        next
+    }
+    fn put(mut ctx: restate.Context, v: str) fails { restate.Error } { ctx.set("v", v)? }
+    fn get(mut ctx: restate.Context) -> Option<str> fails { restate.Error } { ctx.get<str>("v")? }
+    fn count(mut ctx: restate.Context) -> i64 fails { restate.Error } { ctx.get<i64>("n")? ?? 0 }
+    fn keys(mut ctx: restate.Context) -> Vec<str> fails { restate.Error } { ctx.state_keys()? }
+    fn wipe(mut ctx: restate.Context) fails { restate.Error } { ctx.clear_all()? }
+    fn key_is(mut ctx: restate.Context) -> str fails { restate.Error } { ctx.key() }
+}
+
+layer Approval.Live: Approval needs { restate.Runtime } {
+    fn run(mut ctx: restate.Context) -> str fails { restate.Error } {
+        let by = ctx.promise<str>("by")?
+        "approved by ${ctx.wait(move by)?}"
+    }
+    fn approve(mut ctx: restate.Context, by: str) fails { restate.Error } { ctx.resolve_promise("by", by)? }
+    fn refuse(mut ctx: restate.Context, why: str) fails { restate.Error } { ctx.reject_promise("by", why)? }
+    fn peek(mut ctx: restate.Context) -> Option<str> fails { restate.Error } { ctx.peek_promise<str>("by")? }
+}
+
+fn options() -> restate.Options needs { std.sys.Env } {
+    let port = std.sys.Env.var_non_empty("PORT") ?? "9080"
+    let o = restate.Options.port((std.text.parse_u64(port) ?? 9080).to_u16())
+    match std.sys.Env.var_non_empty("IDENTITY_KEY") { .Some(key) => o.with_identity_key(key), .None => o }
+}
+
+fn main() fails { std.sys.IoError } {
+    let tallies = std.sync.Mutex.new(std.Map<str, u64>.new())
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
+        Tally.Live(move tallies),
+        Suite.Live, Suite.Bind, Store.Live, Store.Bind, Approval.Live, Approval.Bind,
+    } {
+        restate.serve(options())?
+    }
+}

@@ -1,0 +1,46 @@
+/// What `@derive(restate.Service)` and its siblings emit calls to. `pub` only because generated code
+/// lives in your package; nothing here is meant to be called by hand.
+namespace restate
+
+/// The deriver passes `ServiceKind` and `HandlerKind` as their positions.
+pub fn restate.derived.service(mut out: Vec<ServiceDef>, name: str, kind_code: u8, doc: str) {
+    let kind: ServiceKind = match kind_code { 0 => .Service, 1 => .Object, _ => .Workflow }
+    out.push(ServiceDef { name: name.clone(), kind, doc: doc.clone(), handlers: [] })
+}
+
+/// Adds a handler to the service described last.
+pub fn restate.derived.handler(mut out: Vec<ServiceDef>, name: str, kind_code: u8, doc: str, takes_input: bool, returns_output: bool) {
+    let kind: HandlerKind = match kind_code { 0 => .Unkeyed, 1 => .Exclusive, 2 => .Shared, _ => .Run }
+    let n = out.len()
+    if n > 0 { out[n - 1].handlers.push(HandlerDef { name: name.clone(), kind, doc: doc.clone(), takes_input, returns_output }) }
+}
+
+pub fn restate.derived.matches(service: str, handler: str, our_service: str, our_handler: str) -> bool {
+    service == our_service && handler == our_handler
+}
+
+pub fn restate.derived.input<T: std.Json>(bytes: [u8]) -> T fails { Error } { decode<T>(bytes)? }
+
+pub fn restate.derived.output<T: std.Json>(value: T) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode<T>(value))
+}
+
+pub fn restate.derived.empty() -> Vec<u8> { [] }
+
+pub fn restate.derived.service_target(service: str, handler: str) -> Target { Target.service(service, handler) }
+
+pub fn restate.derived.object_target(service: str, key: str, handler: str) -> Target { Target.object(service, key, handler) }
+
+pub fn restate.derived.call<O: std.Json>(mut ctx: Context, target: Target, input: [u8]) -> O needs { Runtime } fails { Error } {
+    let Call { response, .. } = ctx.start_call_raw<O>(target, input)?
+    ctx.wait<O>(move response)?
+}
+
+pub fn restate.derived.call_unit(mut ctx: Context, target: Target, input: [u8]) needs { Runtime } fails { Error } {
+    let Call { response, .. } = ctx.start_call_raw<()>(target, input)?
+    ctx.wait_unit(move response)?
+}
+
+pub fn restate.derived.send(mut ctx: Context, target: Target, input: [u8]) -> Invocation needs { Runtime } fails { Error } {
+    ctx.send_raw(target, input, std.time.Duration { ns: 0 })?
+}

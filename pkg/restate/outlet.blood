@@ -1,0 +1,35 @@
+namespace restate
+
+/// What the connection feeds an attempt. A closed channel means the peer went away.
+enum Inbound { Data { bytes: Vec<u8> }, End }
+
+/// What an attempt hands back to its connection, tagged with its HTTP/2 stream.
+struct Outbound { stream: u32, body: OutboundBody }
+
+enum OutboundBody {
+    Head { status: u16, headers: Vec<Header> },
+    Data { bytes: Vec<u8> },
+    /// The response is complete.
+    End,
+    /// The response can't be completed: reset the stream so Restate retries.
+    Abort,
+}
+
+/// An attempt's side of its connection: queues a message, then wakes the poll loop.
+linear struct Outlet {
+    priv stream: u32,
+    priv sink: std.sync.Sink<Outbound>,
+    priv waker: std.sys.Waker,
+}
+
+fn Outlet.send(o: Outlet, move body: OutboundBody) {
+    // A closed queue means the connection is gone, and with it anyone to tell.
+    let _ = o.sink.send(Outbound { stream: o.stream, body })
+    o.waker.wake()
+}
+
+fn Outlet.release(move o: Outlet) {
+    let Outlet { sink, waker, .. } = move o
+    std.sync.Sink.release(move sink)
+    std.sys.Waker.release(move waker)
+}
