@@ -1,0 +1,143 @@
+namespace restate
+
+/// What the connection hands to an attempt's task.
+struct Job {
+    service: str,
+    handler: str,
+    kind: HandlerKind,
+    headers: Vec<Header>,
+}
+
+/// An attempt waiting for a thread.
+linear struct Start {
+    job: Job,
+    inlet: std.sync.Channel<Inbound>,
+    outlet: Outlet,
+    crew: Crew,
+}
+
+fn Start.discard(move s: Start) {
+    let Start { inlet, outlet, crew, .. } = move s
+    std.sync.Channel.release(move inlet)
+    outlet.release()
+    crew.release()
+}
+
+priv struct HandlerInput { key: str, body: Vec<u8> }
+
+/// Runs one attempt from request to response. It always ends the response, so the connection can
+/// retire the stream.
+fn run_attempt(move start: Start) needs { Runtime, Dispatch } {
+    let Start { job, inlet, outlet, crew } = move start
+    let vm = try { Vm.open(job.headers)? } catch {
+        VmRefused { code, message } => {
+            outlet.send(.Head { status: code, headers: [Header { name: "content-type", value: "text/plain" }] })
+            outlet.send(.Data { bytes: std.bytes.of_str(message) })
+            outlet.send(.End)
+            outlet.release()
+            std.sync.Channel.release(move inlet)
+            std.sync.Shared.with_mutex(crew.roster) { mut r => r.exit(false) }
+            crew.release()
+            return
+        }
+    }
+    let ctx = Context { vm: move vm, inlet: move inlet, outlet: move outlet, crew: move crew }
+    // When a step fails, the state machine has already queued whatever the runtime should hear about it.
+    let clean = false
+    if (try ctx.begin()) is .Ok(input) {
+        let (back, got) = invoke(move ctx, job, move input)
+        ctx = move back
+        clean = (try ctx.finish(got)) is .Ok(_)
+    }
+    // Suspensions and VM errors queue a message too, so there is output to send either way.
+    let last = ctx.vm.take_output()
+    if clean || last.len() > 0 {
+        if last.len() > 0 { ctx.outlet.send(.Data { bytes: last }) }
+        ctx.outlet.send(.End)
+    } else {
+        ctx.outlet.send(.Abort)
+    }
+    ctx.close()
+}
+
+fn Context.close(move ctx: Context) needs { Runtime } {
+    let Context { vm, inlet, outlet, crew, leaving, .. } = move ctx
+    vm.close()
+    std.sync.Channel.release(move inlet)
+    outlet.release()
+    std.sync.Shared.with_mutex(crew.roster) { mut r => r.exit(leaving) }
+    crew.release()
+}
+
+/// Answers the request and reads the handler's input.
+priv fn Context.begin(mut ctx: Context) -> HandlerInput needs { Runtime } fails { Error } {
+    let (status, headers) = ctx.vm.response_head()?
+    ctx.outlet.send(.Head { status, headers })
+    while !ctx.vm.is_ready()? { ctx.pump()? }
+
+    let Input { id, key, seed, headers: sent, idempotency_key, scope, limit_key, body } = ctx.vm.input()?
+    ctx.id = id
+    ctx.headers = sent
+    ctx.idempotency_key = idempotency_key
+    ctx.scope = scope
+    ctx.limit_key = limit_key
+    ctx.rng = std.rand.seeded(seed)
+    HandlerInput { key, body }
+}
+
+/// Runs the handler with the context its kind calls for, and hands the plain one back.
+priv fn invoke(move ctx: Context, job: Job, move input: HandlerInput) -> (Context, Result<Vec<u8>, Error>) needs { Dispatch } {
+    let Job { service, handler, kind, .. } = job
+    let HandlerInput { key, body } = move input
+    match kind {
+        .Unkeyed => {
+            let got = try Dispatch.invoke(service, handler, mut ctx, body)
+            (move ctx, got)
+        },
+        .Exclusive => {
+            let own = ObjectContext { base: move ctx, key }
+            let got = try Dispatch.invoke_object(service, handler, mut own, body)
+            let ObjectContext { base, .. } = move own
+            (move base, got)
+        },
+        .SharedObject => {
+            let own = SharedObjectContext { base: move ctx, key }
+            let got = try Dispatch.invoke_shared_object(service, handler, mut own, body)
+            let SharedObjectContext { base, .. } = move own
+            (move base, got)
+        },
+        .Run => {
+            let own = WorkflowContext { base: move ctx, key }
+            let got = try Dispatch.invoke_workflow(service, handler, mut own, body)
+            let WorkflowContext { base, .. } = move own
+            (move base, got)
+        },
+        .SharedWorkflow => {
+            let own = SharedWorkflowContext { base: move ctx, key }
+            let got = try Dispatch.invoke_shared_workflow(service, handler, mut own, body)
+            let SharedWorkflowContext { base, .. } = move own
+            (move base, got)
+        },
+    }
+}
+
+/// Reports the handler's outcome.
+priv fn Context.finish(mut ctx: Context, got: Result<Vec<u8>, Error>) needs { Runtime } fails { Error } {
+    match got {
+        .Ok(bytes) => {
+            ok(Runtime.write_output(ctx.vm.raw, 0, bytes))?
+            ok(Runtime.end(ctx.vm.raw))?
+        },
+        .Err(Error.Terminal { code, message, metadata }) => {
+            // Zero would read as success in the shim.
+            let failure = if code == 0u16 { 500u16 } else { code }
+            ok(Runtime.write_output(ctx.vm.raw, failure.to_u32(), failure_payload(message, metadata)))?
+            ok(Runtime.end(ctx.vm.raw))?
+        },
+        .Err(Error.Retryable { message, after_ms }) => {
+            let has_delay: u32 = if after_ms is .Some(_) { 1 } else { 0 }
+            ok(Runtime.notify_error(ctx.vm.raw, 500, message, has_delay, after_ms ?? 0))?
+        },
+        .Err(Error.AttemptEnded) => fail Error.AttemptEnded,
+    }
+}

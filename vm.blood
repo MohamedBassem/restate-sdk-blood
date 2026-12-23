@@ -1,0 +1,141 @@
+namespace restate
+
+/// One attempt's state machine. Linear, so it is freed exactly once.
+linear struct Vm { priv raw: u64 }
+
+/// How several futures combine; the values match `rsb_vm_do_await`.
+@derive(Copy, Eq)
+enum Combinator { FirstCompleted, AllCompleted, FirstSucceeded, AllSucceeded }
+
+fn Combinator.code(c: Combinator) -> u32 {
+    match c { .FirstCompleted => 0, .AllCompleted => 1, .FirstSucceeded => 2, .AllSucceeded => 3 }
+}
+
+@derive(Copy, Eq)
+enum Step { Completed, NeedInput, ExecuteRun { handle: u32 }, Cancelled }
+
+/// A completed durable operation, before decoding.
+enum Outcome {
+    Void,
+    Success { bytes: Vec<u8> },
+    Failure { code: u16, message: str, metadata: Vec<(str, str)> },
+    StateKeys { keys: Vec<str> },
+    InvocationId { id: str },
+}
+
+struct Input {
+    id: str,
+    key: str,
+    seed: u64,
+    headers: Vec<Header>,
+    idempotency_key: Option<str>,
+    scope: Option<str>,
+    limit_key: Option<str>,
+    body: Vec<u8>,
+}
+
+struct VmRefused { code: u16, message: str }
+
+/// Copies out what the last call left in the scratch buffer.
+fn Vm.scratch(vm: Vm) -> Vec<u8> needs { Runtime } {
+    let n = Runtime.scratch_len(vm.raw)
+    let out = std.bytes.Bytes.zeroed(n)
+    Runtime.scratch_copy(vm.raw, mut out.slice_mut(0, n))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The state machine already queued its error for the runtime, so all that's left is to stop.
+priv fn ok(status: i32) fails { Error } {
+    if status != 0 { fail Error.AttemptEnded }
+}
+
+fn Vm.open(headers: [Header]) -> Vm needs { Runtime } fails { VmRefused } {
+    let raw = std.bytes.Bytes.new()
+    put_headers(mut raw, headers)
+    let status: i32 = 0
+    let vm = Vm { raw: Runtime.vm_new(raw, mut status) }
+    if status != 0 {
+        let bytes = vm.scratch()
+        vm.close()
+        let r = std.bytes.Reader.new(bytes)
+        let code = read_u16(mut r)
+        fail VmRefused { code, message: read_str(mut r) }
+    }
+    vm
+}
+
+fn Vm.close(move vm: Vm) needs { Runtime } {
+    let Vm { raw } = move vm
+    Runtime.vm_free(raw)
+}
+
+fn Vm.response_head(vm: Vm) -> (u16, Vec<Header>) needs { Runtime } fails { Error } {
+    ok(Runtime.response_head(vm.raw))?
+    let bytes = vm.scratch()
+    let r = std.bytes.Reader.new(bytes)
+    let status = read_u16(mut r)
+    (status, read_headers(mut r))
+}
+
+/// Everything the state machine wants to send, or empty after a panic closed it.
+fn Vm.take_output(vm: Vm) -> Vec<u8> needs { Runtime } {
+    if Runtime.take_output(vm.raw) == 0 { vm.scratch() } else { [] }
+}
+
+fn Vm.is_ready(vm: Vm) -> bool needs { Runtime } fails { Error } {
+    let ready: u32 = 0
+    ok(Runtime.is_ready(vm.raw, mut ready))?
+    ready != 0
+}
+
+fn Vm.input(vm: Vm) -> Input needs { Runtime } fails { Error } {
+    ok(Runtime.sys_input(vm.raw))?
+    let bytes = vm.scratch()
+    let r = std.bytes.Reader.new(bytes)
+    let id = read_str(mut r)
+    let key = read_str(mut r)
+    let seed = read_u64(mut r)
+    let headers = read_headers(mut r)
+    let idempotency_key = read_opt_str(mut r)
+    let scope = read_opt_str(mut r)
+    let limit_key = read_opt_str(mut r)
+    Input { id, key, seed, headers, idempotency_key, scope, limit_key, body: read_rest(mut r) }
+}
+
+fn Vm.step(vm: Vm, combinator: Combinator, handles: [u32]) -> Step needs { Runtime } fails { Error } {
+    let response: u32 = 0
+    let run: u32 = 0
+    ok(Runtime.do_await(vm.raw, combinator.code(), handles, mut response, mut run))?
+    match response {
+        0 => .Completed,
+        1 => .NeedInput,
+        2 => .ExecuteRun { handle: run },
+        _ => .Cancelled,
+    }
+}
+
+fn Vm.is_completed(vm: Vm, handle: u32) -> bool needs { Runtime } fails { Error } {
+    let done: u32 = 0
+    ok(Runtime.is_completed(vm.raw, handle, mut done))?
+    done != 0
+}
+
+/// Takes a completed notification; `.None` while it is pending. The state machine forgets the handle,
+/// and reports it as pending from then on.
+fn Vm.take(vm: Vm, handle: u32) -> Option<Outcome> needs { Runtime } fails { Error } {
+    ok(Runtime.take_notification(vm.raw, handle))?
+    let bytes = vm.scratch()
+    let r = std.bytes.Reader.new(bytes)
+    match read_u8(mut r) {
+        0 => .None,
+        1 => .Some(Outcome.Void),
+        2 => .Some(Outcome.Success { bytes: read_rest(mut r) }),
+        3 => {
+            let code = read_u16(mut r)
+            let message = read_str(mut r)
+            .Some(Outcome.Failure { code, message, metadata: read_pairs(mut r) })
+        },
+        4 => .Some(Outcome.StateKeys { keys: read_strs(mut r) }),
+        _ => .Some(Outcome.InvocationId { id: std.text.from_utf8_lossy(read_rest(mut r)) }),
+    }
+}

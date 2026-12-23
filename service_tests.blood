@@ -1,0 +1,108 @@
+namespace restate
+
+@derive(Object)
+@restate.name(is: "store.Cart")
+@restate.options(journal_retention: "2d")
+pub shareable service Cart {
+    /// Adds an item.
+    fn add(mut ctx: ObjectContext, item: str) -> u64 fails { Error };
+    @restate.name(is: "itemCount")
+    fn count(mut ctx: SharedObjectContext) -> u64 fails { Error };
+    @restate.options(ingress_private: true, abort_timeout: "1500ms")
+    @restate.retry(factor: "1.5", max_attempts: 3, on_max_attempts: "kill")
+    fn empty(mut ctx: ObjectContext) fails { Error };
+}
+
+layer Cart.Test: Cart {
+    fn add(mut _ctx: ObjectContext, item: str) -> u64 fails { Error } { item.len() }
+    fn count(mut _ctx: SharedObjectContext) -> u64 fails { Error } { 2 }
+    fn empty(mut _ctx: ObjectContext) fails { Error } {}
+}
+
+@derive(Workflow)
+pub shareable service Order {
+    fn run(mut ctx: WorkflowContext) fails { Error };
+    fn status(mut ctx: SharedWorkflowContext) -> str fails { Error };
+}
+
+layer Order.Test: Order {
+    fn run(mut _ctx: WorkflowContext) fails { Error } {}
+    fn status(mut _ctx: SharedWorkflowContext) -> str fails { Error } { "new" }
+}
+
+test "derived layers stack into one manifest" {
+    provide { Dispatch.None, Cart.Test, Cart.Bind, Order.Test, Order.Bind } {
+        let services: Vec<ServiceDef> = []
+        Dispatch.describe(mut services)
+        assert services.len() == 2
+        // Blood stacks bare layers in an order of its own.
+        let first_is_cart = services[0].name == "store.Cart"
+        let cart = if first_is_cart { services[0].clone() } else { services[1].clone() }
+        let order = if first_is_cart { services[1].clone() } else { services[0].clone() }
+        assert cart.name == "store.Cart" && cart.kind == .Object && order.kind == .Workflow
+        assert cart.handlers[0].name == "add" && cart.handlers[1].name == "itemCount" && cart.handlers[2].name == "empty"
+        assert cart.handlers[0].kind == .Exclusive && cart.handlers[1].kind == .SharedObject
+        assert cart.handlers[0].doc == "Adds an item."
+        assert cart.handlers[0].takes_input && !cart.handlers[1].takes_input && !cart.handlers[2].returns_output
+        assert order.handlers[0].kind == .Run && order.handlers[1].kind == .SharedWorkflow
+        assert cart.settings == Settings { journal_retention: .Some(172_800_000) } && cart.handlers[0].settings == Settings {}
+        assert cart.handlers[2].settings == Settings { ingress_private: .Some(true), abort_timeout: .Some(1500), factor: .Some(1.5), max_attempts: .Some(3), on_max_attempts: "KILL" }
+        assert oldest_manifest_version([order.clone()]) == 2 && oldest_manifest_version([order.clone(), cart.clone()]) == 4
+        let json = manifest([cart], 5, 7)
+        assert json.contains("\"ty\":\"VIRTUAL_OBJECT\",\"journalRetention\":172800000,\"handlers\":[")
+        assert json.contains("\"output\":{},\"abortTimeout\":1500,\"ingressPrivate\":true,\"retryPolicyExponentiationFactor\":1.5,\"retryPolicyMaxAttempts\":3,\"retryPolicyOnMaxAttempts\":\"KILL\"}")
+        assert manifest([order], 5, 7) == "{\"protocolMode\":\"BIDI_STREAM\",\"minProtocolVersion\":5,\"maxProtocolVersion\":7,\"services\":[{\"name\":\"Order\",\"ty\":\"WORKFLOW\",\"handlers\":[{\"name\":\"run\",\"ty\":\"WORKFLOW\",\"input\":{},\"output\":{}},{\"name\":\"status\",\"ty\":\"SHARED\",\"input\":{},\"output\":{\"contentType\":\"application/json\"}}]}]}"
+    }
+}
+
+test "derived targets carry the public names" {
+    let t = Cart.Target.count("k1").with_idempotency_key("once").with_header("a", "b")
+    assert t.service == "store.Cart" && t.handler == "itemCount"
+    assert t.key == .Some("k1") && t.idempotency_key == .Some("once") && t.headers.len() == 1
+}
+
+test "requests preserve public names, key, input and response type" {
+    let add: Request<u64> = Cart.Request.add("k1", "item").with_idempotency_key("once").with_header("x-test", "value")
+    assert add.target.service == "store.Cart" && add.target.key == .Some("k1")
+    assert add.target.idempotency_key == .Some("once") && add.target.headers[0].value == "value"
+    assert std.text.from_utf8_lossy(add.input) == "\"item\""
+    let count = Cart.Request.count("k1")
+    assert count.target.handler == "itemCount" && count.input.len() == 0
+    let run: Request<(), UnitReply> = Order.Request.run("k2")
+    assert run.target.is_run && run.target.key == .Some("k2") && run.input.len() == 0
+}
+
+test "dynamic requests distinguish JSON null from no input" {
+    let target = Target.service("Mail", "deliver")
+    let json = Request.json<Option<str>, bool>(target, .None)
+    let unit = Request.unit<Option<str>>(target, .None)
+    let empty = Request.unit_from_bytes(move target, [])
+    assert std.text.from_utf8_lossy(json.input) == "null"
+    assert std.text.from_utf8_lossy(unit.input) == "null"
+    assert empty.input.len() == 0
+}
+
+test "only some targets name an invocation that already started" {
+    assert (try Order.Target.run("k").encode_started()) is .Ok(_)
+    assert (try Order.Target.status("k").encode_started()) is .Err(Error.Terminal { .. })
+    assert (try Order.Target.status("k").with_idempotency_key("once").encode_started()) is .Ok(_)
+}
+
+test "times" {
+    for (text, ms) in [("0s", 0u64), ("250ms", 250), ("90s", 90_000), ("5m", 300_000), ("2h", 7_200_000), ("7d", 604_800_000)] { assert duration_ms(text) == .Some(ms) }
+    for bad in ["", "5", "s", "1.5s", "-1s", "5 m", "5min", "999999999999d"] { assert duration_ms(bad) == .None }
+}
+
+test "discovery negotiates the newest shared manifest version" {
+    let v = "application/vnd.restate.endpointmanifest.v"
+    assert manifest_version("${v}2+json, ${v}3+json") == .Some(3u32)
+    assert manifest_version("${v}4+json") == .Some(4u32)
+    assert manifest_version("") == .Some(4u32)
+    assert manifest_version("application/json") == .None
+}
+
+test "names follow Restate's rules" {
+    for good in ["a", "_a", "_1", "Greet_2"] { assert valid_name(good, false) }
+    for bad in ["", "_", "1a", "__a", "a-b", "a.b", "é"] { assert !valid_name(bad, false) }
+    assert valid_name("a-b.c", true) && !valid_name("-a", true)
+}

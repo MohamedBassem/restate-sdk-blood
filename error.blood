@@ -1,0 +1,26 @@
+namespace restate
+
+/// Why a handler or a durable call stopped.
+///
+/// Catch `.Terminal` to compensate or fall back. Let the other two through with `_ => ?`: they end
+/// this attempt, and Restate starts another one that replays the journal up to the same point.
+@derive(Eq, Show)
+pub enum Error {
+    /// A final outcome. Returned from a handler it fails the invocation, without a retry. The caller
+    /// gets all three; `metadata` holds names and values of your choice.
+    Terminal { code: u16, message: str, metadata: Vec<(str, str)> = [] },
+    /// A transient failure: Restate retries, after `after_ms` when given, else by its own policy.
+    Retryable { message: str, after_ms: Option<u64> },
+    /// The attempt is over: suspended, disconnected, or closed by the state machine. Only the SDK
+    /// raises it, and every later call on the same [[Context]] fails with it too.
+    AttemptEnded,
+}
+
+/// A final failure with HTTP-like code 500.
+pub fn Error.terminal(message: str) -> Error { .Terminal { code: 500u16, message: message.clone() } }
+
+/// A transient failure that Restate retries by its own policy.
+pub fn Error.retryable(message: str) -> Error { .Retryable { message: message.clone(), after_ms: .None } }
+
+/// The code of the terminal failure a cancelled invocation observes.
+pub const CANCELLED: u16 = 409u16

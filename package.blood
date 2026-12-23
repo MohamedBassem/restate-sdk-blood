@@ -1,0 +1,16 @@
+/// `restate`: durable services, virtual objects and workflows for Restate, in Blood.
+///
+/// Release tags include both archives. Source builds use `scripts/build-core.sh`.
+Package {
+    name: "restate"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["rsb_*"]
+        common: Link { libs: ["restate_blood_core"] }
+        macos: Link { lib_dirs: ["lib/macos"] }
+        linux: Link { lib_dirs: ["lib/linux"] }
+    }
+}

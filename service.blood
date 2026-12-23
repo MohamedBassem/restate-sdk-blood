@@ -1,0 +1,179 @@
+/// Service definitions, the discovery manifest, and the seam between the server and your handlers.
+namespace restate
+
+@derive(Copy, Eq, Show)
+pub enum ServiceKind { Service, Object, Workflow }
+
+/// What a handler may do, which its context type says.
+@derive(Copy, Eq, Show)
+pub enum HandlerKind {
+    /// [[Context]]: a service's handler, which has no key.
+    Unkeyed,
+    /// [[ObjectContext]]: one call at a time per key, with write access to its state.
+    Exclusive,
+    /// [[SharedObjectContext]]: any number at once, with read-only state.
+    SharedObject,
+    /// [[WorkflowContext]]: the body of a workflow, which runs once per key.
+    Run,
+    /// [[SharedWorkflowContext]]: a workflow's other handlers, with read-only state.
+    SharedWorkflow,
+}
+
+/// What `@restate.options` and `@restate.retry` set, in milliseconds. A handler without a setting has
+/// its service's, and a service without one has the server's.
+@derive(std.Json, Eq)
+pub struct Settings {
+    @std.Json(rename: "inactivityTimeout", omit_empty: true) pub inactivity_timeout: Option<u64> = .None,
+    @std.Json(rename: "abortTimeout", omit_empty: true) pub abort_timeout: Option<u64> = .None,
+    @std.Json(rename: "journalRetention", omit_empty: true) pub journal_retention: Option<u64> = .None,
+    @std.Json(rename: "idempotencyRetention", omit_empty: true) pub idempotency_retention: Option<u64> = .None,
+    @std.Json(rename: "workflowCompletionRetention", omit_empty: true) pub workflow_retention: Option<u64> = .None,
+    @std.Json(rename: "ingressPrivate", omit_empty: true) pub ingress_private: Option<bool> = .None,
+    @std.Json(rename: "enableLazyState", omit_empty: true) pub lazy_state: Option<bool> = .None,
+    @std.Json(rename: "retryPolicyInitialInterval", omit_empty: true) pub initial_interval: Option<u64> = .None,
+    @std.Json(rename: "retryPolicyMaxInterval", omit_empty: true) pub max_interval: Option<u64> = .None,
+    @std.Json(rename: "retryPolicyExponentiationFactor", omit_empty: true) pub factor: Option<f64> = .None,
+    @std.Json(rename: "retryPolicyMaxAttempts", omit_empty: true) pub max_attempts: Option<u64> = .None,
+    /// `PAUSE` or `KILL`.
+    @std.Json(rename: "retryPolicyOnMaxAttempts", omit_empty: true) pub on_max_attempts: str = "",
+}
+
+/// The oldest manifest version with a place for `s`.
+priv fn Settings.manifest_version(s: Settings) -> u32 {
+    let retries = Settings {
+        initial_interval: s.initial_interval, max_interval: s.max_interval, factor: s.factor,
+        max_attempts: s.max_attempts, on_max_attempts: s.on_max_attempts.clone(),
+    }
+    if retries != (Settings {}) { 4 } else if s != (Settings {}) { 3 } else { 2 }
+}
+
+pub struct HandlerDef {
+    pub name: str,
+    pub kind: HandlerKind,
+    pub doc: str = "",
+    /// Whether the handler takes a JSON body; without one Restate rejects requests that carry it.
+    pub takes_input: bool = true,
+    pub returns_output: bool = true,
+    pub settings: Settings = Settings {},
+}
+
+pub struct ServiceDef {
+    pub name: str,
+    pub kind: ServiceKind,
+    pub doc: str = "",
+    pub settings: Settings = Settings {},
+    pub handlers: Vec<HandlerDef>,
+}
+
+/// Every service an endpoint serves.
+///
+/// `@derive(restate.Service)` writes a layer `{T}.Bind` that adds one service and passes the rest on,
+/// so stack as many as you like, in any order:
+/// `provide { restate.Dispatch.None, Greeter.Bind, Counter.Bind }`.
+///
+/// The `invoke` ops run one handler, each for its own [[HandlerKind]]: JSON in, JSON out, and empty
+/// for `()`.
+pub shareable service Dispatch {
+    fn describe(mut out: Vec<ServiceDef>);
+    fn invoke(service: str, handler: str, mut ctx: Context, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_object(service: str, handler: str, mut ctx: ObjectContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_shared_object(service: str, handler: str, mut ctx: SharedObjectContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_workflow(service: str, handler: str, mut ctx: WorkflowContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_shared_workflow(service: str, handler: str, mut ctx: SharedWorkflowContext, input: [u8]) -> Vec<u8> fails { Error };
+}
+
+priv fn no_handler(service: str, handler: str) -> Error {
+    .Terminal { code: 404u16, message: "no handler `${service}/${handler}`" }
+}
+
+/// The end of the chain: serves nothing.
+pub layer restate.Dispatch.None: Dispatch {
+    fn describe(mut _out: Vec<ServiceDef>) {}
+    fn invoke(service: str, handler: str, mut _ctx: Context, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_object(service: str, handler: str, mut _ctx: ObjectContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_shared_object(service: str, handler: str, mut _ctx: SharedObjectContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_workflow(service: str, handler: str, mut _ctx: WorkflowContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_shared_workflow(service: str, handler: str, mut _ctx: SharedWorkflowContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+}
+
+// ── Discovery ───────────────────────────────────────────────────────────────────────────────
+
+priv const JSON: str = "application/json"
+priv const MANIFEST_PREFIX: str = "application/vnd.restate.endpointmanifest.v"
+
+@derive(std.Json)
+priv struct PayloadJson {
+    @std.Json(omit_empty: true) required: Option<bool> = .None,
+    @std.Json(rename: "contentType", omit_empty: true) content_type: str = "",
+}
+
+@derive(std.Json)
+priv struct HandlerJson {
+    name: str,
+    @std.Json(omit_empty: true) ty: str = "",
+    @std.Json(omit_empty: true) documentation: str = "",
+    input: PayloadJson,
+    output: PayloadJson,
+    @std.Json(flatten: true) settings: Settings,
+}
+
+@derive(std.Json)
+priv struct ServiceJson {
+    name: str,
+    ty: str,
+    @std.Json(omit_empty: true) documentation: str = "",
+    @std.Json(flatten: true) settings: Settings,
+    handlers: Vec<HandlerJson>,
+}
+
+@derive(std.Json)
+priv struct ManifestJson {
+    @std.Json(rename: "protocolMode") protocol_mode: str,
+    @std.Json(rename: "minProtocolVersion") min_version: u32,
+    @std.Json(rename: "maxProtocolVersion") max_version: u32,
+    services: Vec<ServiceJson>,
+}
+
+priv fn handler_json(h: HandlerDef) -> HandlerJson {
+    HandlerJson {
+        name: h.name.clone(),
+        ty: match h.kind { .Unkeyed => "", .Exclusive => "EXCLUSIVE", .Run => "WORKFLOW", .SharedObject | .SharedWorkflow => "SHARED" },
+        documentation: h.doc.clone(),
+        input: if h.takes_input { PayloadJson { required: .Some(true), content_type: JSON } } else { PayloadJson {} },
+        output: if h.returns_output { PayloadJson { content_type: JSON } } else { PayloadJson {} },
+        settings: h.settings.clone(),
+    }
+}
+
+fn manifest(services: [ServiceDef], min_version: u32, max_version: u32) -> str {
+    let out: Vec<ServiceJson> = []
+    for s in services {
+        out.push(ServiceJson {
+            name: s.name.clone(),
+            ty: match s.kind { .Service => "SERVICE", .Object => "VIRTUAL_OBJECT", .Workflow => "WORKFLOW" },
+            documentation: s.doc.clone(),
+            settings: s.settings.clone(),
+            handlers: [handler_json(h) for h in s.handlers],
+        })
+    }
+    std.json.encode(ManifestJson { protocol_mode: "BIDI_STREAM", min_version, max_version, services: out })
+}
+
+/// The oldest manifest version that can say everything about `services`.
+fn oldest_manifest_version(services: [ServiceDef]) -> u32 {
+    let version: u32 = 2
+    for s in services {
+        version = std.num.max<u32>(version, s.settings.manifest_version())
+        for h in s.handlers { version = std.num.max<u32>(version, h.settings.manifest_version()) }
+    }
+    version
+}
+
+fn manifest_type(version: u32) -> str { "${MANIFEST_PREFIX}${version}+json" }
+
+/// The newest manifest version both sides know, or `.None` when `accept` names none of ours.
+fn manifest_version(accept: str) -> Option<u32> {
+    if accept.is_empty() || accept.contains("*/*") { return .Some(4) }
+    for v in [4u32, 3, 2] { if accept.contains(manifest_type(v)) { return .Some(v) } }
+    .None
+}
