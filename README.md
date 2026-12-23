@@ -34,6 +34,29 @@ fn main() fails { std.sys.IoError } {
 }
 ```
 
+## Run an example
+
+Copy [greeter](examples/greeter) or [signup](examples/signup) into your own project directory, or run it in place. Each is a standalone Blood package with its own grants and lockfile, pinned to [v0.1.0](https://github.com/MohamedBassem/restate-sdk-blood/releases/tag/v0.1.0). You need Blood 0.0.19 and its native build tools on macOS arm64 or Linux x86-64 (glibc). The SDK includes the compiled Rust library.
+
+To try the greeter from a checkout, run these commands in one terminal with a local Restate server running.
+
+```sh
+cd examples/greeter
+blood pkg fetch
+blood build -o target/greeter
+./target/greeter
+```
+
+In another terminal, register the service and call it twice. The counter for Ann should advance from 1 to 2.
+
+```sh
+restate deployments register http://localhost:9080
+curl localhost:8080/Greeter/greet --json '"Ann"'
+curl localhost:8080/Greeter/greet --json '"Ann"'
+```
+
+The [signup workflow](examples/signup) prints a verification code and waits up to a day for a user to enter it. It listens on port 9081, so you can run both examples together.
+
 ## Install in your own project
 
 Release tags include a static library for macOS arm64 and Linux x86-64 (glibc). You need Blood 0.0.19 and its usual native build tools. Rust is only needed when building the SDK from source.
@@ -49,7 +72,7 @@ grants: [
 ]
 ```
 
-From your service's package directory, use a [published tag](https://github.com/MohamedBassem/restate-sdk-blood/tags). The example uses `v0.1.0` as a placeholder.
+From your service's package directory, add the published SDK.
 
 ```sh
 blood pkg add github:MohamedBassem/restate-sdk-blood@v0.1.0 \
@@ -58,26 +81,9 @@ blood pkg add github:MohamedBassem/restate-sdk-blood@v0.1.0 \
 
 Commit the updated manifest and `package.lock`. On another machine, run `blood pkg fetch` and build your service as usual. Only the SDK needs FFI access.
 
-## Run the example from source
-
-In a checkout of `main`, you need Blood 0.0.19, a Rust toolchain and `restate-server`.
-
-```sh
-blood pkg fetch                               # downloads Blood's HTTP package
-./scripts/build-core.sh                       # builds the Rust part into pkg/restate/lib
-blood build examples/greeter -o target/greeter
-./target/greeter &
-
-restate-server &
-restate deployments register http://localhost:9080
-curl localhost:8080/Greeter/greet --json '"Ann"'
-```
-
-[`examples/signup`](examples/signup/main.blood) is a workflow that waits up to a day for a verification code.
-
 ## Publish a package
 
-Run the [Release workflow](.github/workflows/release.yml) on `main` with a new tag such as `v0.1.0`. Each runner builds its Rust archive, tests the SDK, and installs a temporary Git tag into a standalone copy of the greeter. After both builds pass, the workflow pushes a single tag containing the Blood package at the root, both archives and the license. Its commit message records the source revision. The workflow leaves `main` untouched and refuses to replace an existing tag.
+Run the [Release workflow](.github/workflows/release.yml) on `main` with a new version tag. Each runner builds its Rust archive, tests the SDK, and builds temporary copies of both examples against a local Git tag. After both builds pass, the workflow pushes a single tag containing the Blood package at the root, both archives and the license. Its commit message records the source revision. The workflow leaves `main` untouched and refuses to replace an existing tag.
 
 To test an installation locally after `./scripts/build-core.sh`, run `python3 scripts/release.py v0.0.0 --test macos` on macOS arm64 or use `--test linux` on Linux x86-64. The test creates its tag in a temporary repository.
 
@@ -257,7 +263,11 @@ To accept requests only from your own Restate server, pass its public key with `
 
 ## Test
 
+The root workspace contains the SDK and the end-to-end suite. To build from source, install Rust alongside Blood and run these commands from the repository root.
+
 ```sh
+blood pkg fetch
+./scripts/build-core.sh
 cargo test --manifest-path core/Cargo.toml    # the C interface
 python3 scripts/forward.py --check             # generated context methods
 blood test pkg/restate                        # manifest, names, derive
@@ -266,7 +276,7 @@ blood build e2e -o target/e2e && ./scripts/e2e.py
 ./scripts/e2e.py --experimental               # again with protocol 7, plus scopes
 ```
 
-CI runs all of this on Linux x86-64.
+CI runs these tests on Linux x86-64. It also builds both examples twice, first with their published dependencies and then with the SDK from this checkout.
 
 `scripts/e2e.py` starts its own `restate-server` on free ports in a temporary directory and takes about 20 seconds. It also needs Python 3, `curl` and an `openssl` with Ed25519. It suspends invocations after 300 ms so that most cases also go through replay, and it stops and kills the endpoint with calls in flight.
 

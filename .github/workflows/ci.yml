@@ -32,6 +32,12 @@ jobs:
           sha256sum --check "$name.tar.xz.sha256"
           tar -xf "$name.tar.xz"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Build the standalone examples with the published SDK
+        run: |
+          for app in examples/greeter examples/signup; do
+            (cd "$app" && blood pkg fetch && blood build -o "target/$(basename "$app")")
+          done
+          git diff --exit-code -- examples
       - name: Check the Rust core
         run: |
           cargo fmt --check --manifest-path core/Cargo.toml
@@ -41,9 +47,9 @@ jobs:
       - run: ./scripts/build-core.sh
       - run: python3 scripts/forward.py --check
       - run: blood test pkg/restate
-      - run: python3 scripts/release.py v0.0.0 --test linux
-      - name: Build the examples and the end-to-end suite
-        run: for p in examples/greeter examples/signup e2e; do blood build "$p" -o "target/$(basename "$p")"; done
+      - name: Build the examples with the local SDK
+        run: python3 scripts/release.py v0.0.0 --test linux
+      - run: blood build e2e -o target/e2e
       - run: ./scripts/refused.py
       - run: ./scripts/e2e.py
       - run: ./scripts/e2e.py --experimental

@@ -2,6 +2,17 @@ Package {
     name: "greeter"
     entry: "greeter.main"
     deps: [
-        Dep { name: "restate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep {
+            name: "restate"
+            source: .Git { url: "https://github.com/MohamedBassem/restate-sdk-blood.git", tag: "v0.1.0" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+            allow_ffi: true
+        }
+    ]
+    grants: [
+        Grant { via: ["restate", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["restate", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["restate", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["restate", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

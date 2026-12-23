@@ -41,6 +41,6 @@ fn main() fails { std.sys.IoError } {
         std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
         Mailer.Log, Signup.Live, Signup.Bind,
     } {
-        restate.serve(restate.Options.port(9080))?
+        restate.serve(restate.Options.port(9081))?
     }
 }

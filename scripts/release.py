@@ -52,30 +52,28 @@ def test(tag, system):
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp).resolve() / "restate-sdk-blood"
         package(repo, tag, [system])
-        app = repo.parent / "greeter"
-        app.mkdir()
-        shutil.copyfile(ROOT / "examples/greeter/main.blood", app / "main.blood")
-        (app / "package.blood").write_text("""Package {
-    name: "greeter"
-    entry: "greeter.main"
-    grants: [
-        Grant { via: ["restate", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["restate", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["restate", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["restate", "http", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
-""")
-        run(app, "blood", "pkg", "add", repo.as_uri(), "--tag", tag, "--name", "restate",
-            "--caps", "Clock,Fs,Net,Process,Random,Scheduler", "--allow-ffi")
-        run(app, "blood", "build", "-o", "greeter")
+        for example in sorted((ROOT / "examples").glob("*/package.blood")):
+            app = repo.parent / example.parent.name
+            shutil.copytree(example.parent, app, ignore=shutil.ignore_patterns(".blood", "target", "package.lock"))
+            # Keep the example's grants and capabilities. Resolve only the SDK from this build.
+            manifest = app / "package.blood"
+            contents, count = re.subn(
+                r'(name:\s*"restate"\s+source:\s*)\.Git\s*\{[^}]+\}',
+                rf'\g<1>.Git {{ url: "{repo.as_uri()}", tag: "{tag}" }}',
+                manifest.read_text(),
+            )
+            if count != 1:
+                raise SystemExit(f"Expected one Restate Git dependency in {example}")
+            manifest.write_text(contents)
+            run(app, "blood", "pkg", "lock")
+            run(app, "blood", "build", "-o", f"target/{app.name}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--test", choices=TARGETS, help="install a single-platform tag and build the greeter")
+    mode.add_argument("--test", choices=TARGETS, help="install a single-platform tag and build the examples")
     mode.add_argument("--output", type=Path, help="new Git repository for the cross-platform release")
     args = parser.parse_args()
     if args.test:
