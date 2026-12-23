@@ -99,6 +99,11 @@ fn check_unreachable() needs { restate.Ingress } fails { Unexpected } {
     expect(got is .Err(restate.IngressError.Unreachable { maybe_sent: false, .. }), "no server: ${got}")?
 }
 
+fn check_bad_host() needs { restate.Ingress } fails { Unexpected } {
+    let got = try restate.Ingress.call(Suite.Request.nap(5000))
+    expect(got is .Err(restate.IngressError.Invalid { .. }), "a bad host: ${got}")?
+}
+
 fn check_timeout() needs { restate.Ingress } fails { Unexpected } {
     let got = try restate.Ingress.call(Suite.Request.nap(5000))
     expect(got is .Err(restate.IngressError.Unreachable { maybe_sent: true, .. }), "timeout: ${got}")?
@@ -112,6 +117,7 @@ fn check_all(url: str, once: str) -> u8 needs { std.sys.Host } {
             if std.sys.Env.var_non_empty("SCOPES") is .Some(_) { check_scope(once)? }
         }
         provide { restate.Ingress.Live(restate.IngressOptions.url("http://127.0.0.1:1")) } { check_unreachable()? }
+        provide { restate.Ingress.Live(restate.IngressOptions.url("http://bad_host!")) } { check_bad_host()? }
         provide { restate.Ingress.Live(restate.IngressOptions.url(url).with_timeout(std.time.millis(500))) } { check_timeout()? }
         0u8
     } catch {

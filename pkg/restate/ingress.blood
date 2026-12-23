@@ -28,6 +28,9 @@ pub enum IngressError {
     /// Restate itself refused, with this HTTP status: there is no such handler, say, or it is private.
     /// After a 5xx the handler may still run.
     Refused { code: u16, message: str },
+    /// The request makes no sense, such as one with a bad header, a bad URL, or a target that names no
+    /// invocation. It wasn't sent, and repeating it won't help.
+    Invalid { message: str },
     /// No answer came. If `maybe_sent`, the handler may still run, so only repeat a request that has an
     /// idempotency key or runs a workflow.
     Unreachable { message: str, maybe_sent: bool },
@@ -78,9 +81,9 @@ pub fn IngressOptions.with_max_reply(move o: IngressOptions, bytes: u64) -> Ingr
     o
 }
 
-/// What went wrong, without the user name and password that `url` may have. The HTTP client refuses such a URL.
-priv fn describe(url: str, err: http.ClientError) -> str {
-    let out = err.describe()
+/// `text` without the user name and password that `url` may have. The HTTP client refuses such a URL.
+priv fn without_credentials(url: str, text: str) -> str {
+    let out = text.clone()
     let start = try { url.find("://")? + 3 } catch { NotFound {} => 0 }
     let slash = start
     while slash < url.len() && url.byte(slash) != '/' { slash += 1 }
@@ -101,7 +104,7 @@ pub layer Ingress.Live(move options: IngressOptions): Ingress
     fn post(path: str, headers: [Header], body: [u8]) -> IngressResponse fails { IngressError } {
         // Restate usually is at a private address, often without TLS. The package refuses both by default.
         provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-            post_http(options, path, headers, body)?
+            post_http(options, path, headers, body, false)?
         }
     }
 }
@@ -109,10 +112,14 @@ pub layer Ingress.Live(move options: IngressOptions): Ingress
 /// Reaches the ingress through the program's own `http.Client`, which may keep connections open or
 /// add to the requests. Don't let it repeat a `POST` unless every request has an idempotency key.
 pub layer Ingress.Over(move options: IngressOptions): Ingress needs { http.Client } {
-    fn post(path: str, headers: [Header], body: [u8]) -> IngressResponse fails { IngressError } { post_http(options, path, headers, body)? }
+    fn post(path: str, headers: [Header], body: [u8]) -> IngressResponse fails { IngressError } { post_http(options, path, headers, body, true)? }
 }
 
-priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [u8]) -> IngressResponse needs { http.Client } fails { IngressError } {
+/// `may_redirect` if the client may follow redirects, so that an error can come after the request.
+priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [u8], may_redirect: bool) -> IngressResponse needs { http.Client } fails { IngressError } {
+    let url = try { http.parse_url("${options.url}${path}")? } catch {
+        http.BadUrl { .. } => fail .Invalid { message: "bad url: ${without_credentials(options.url, options.url)}" },
+    }
     let request = http.ClientRequest.post("${options.url}${path}")
         .with_max_response_bytes(options.max_reply)
         .with_timeout(http.ClientTimeout { headers_ms: 0, total_ms: options.timeout_ms, idle_ms: 0 })
@@ -122,15 +129,19 @@ priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [
         if options.bearer is .Some(token) { request = request.with_bearer(token)? }
         request = with_headers(move request, options.headers)?
         request = with_headers(move request, headers)?
-    } catch { bad => fail .Unreachable { message: "bad header: ${bad}", maybe_sent: false } }
+    } catch { bad => fail .Invalid { message: "bad header: ${bad}" } }
     try {
         let got = http.Client.execute(request)?
         let received = [Header { name: std.text.ascii_lower_str(h.name), value: std.text.from_utf8_lossy(h.value) } for h in got.headers.entries()]
         IngressResponse { status: got.status, headers: received, body: move got.body }
     } catch {
-        err => fail match err {
-            http.ClientError.Request { kind, .. } => IngressError.Unreachable { message: describe(options.url, err), maybe_sent: maybe_sent(kind) },
-            http.ClientError.Response { .. } => IngressError.BadReply { message: describe(options.url, err) },
+        err => {
+            let message = without_credentials(options.url, err.describe())
+            fail match err {
+                http.ClientError.Request { kind, .. } =>
+                    if is_invalid(kind, may_redirect, url.scheme is .Http) { IngressError.Invalid { message } } else { IngressError.Unreachable { message, maybe_sent: maybe_sent(kind) } },
+                http.ClientError.Response { .. } => IngressError.BadReply { message },
+            }
         },
     }
 }
@@ -150,11 +161,21 @@ priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.t
 
 priv fn without_header(headers: [Header], name: str) -> Vec<Header> { [h.clone() for h in headers if !same_name(h.name, name)] }
 
+/// Whether the client refused the request itself. It may also refuse where a redirect leads, after sending it.
+priv fn is_invalid(kind: http.RequestError, may_redirect: bool, cleartext: bool) -> bool {
+    match kind {
+        .InvalidHeader { .. } => true,
+        .InvalidUrl { .. } => !may_redirect,
+        .Insecure => !may_redirect || cleartext,
+        _ => false,
+    }
+}
+
 /// False only for what is certain to come before the request. A TLS connection can also break after it, and a
 /// client that follows redirects has sent it by then.
 priv fn maybe_sent(kind: http.RequestError) -> bool {
     match kind {
-        .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } => false,
+        .Connect { .. } | .Dns { .. } => false,
         .Tls { kind: .Disabled | .BadCert | .UnknownCa | .HostnameMismatch | .Expired, .. } => false,
         .Timeout { phase } => phase != http.TimeoutPhase.Connect,
         _ => true,
@@ -298,7 +319,7 @@ fn Target.ingress_json(t: Target) -> str fails { IngressError } {
         },
         (.None, .Some(key)) if t.is_run =>
             "{\"target\":\"workflow\",\"workflowName\":${std.json.encode<str>(t.service)},\"workflowKey\":${std.json.encode<str>(key)}",
-        _ => fail .Refused { code: 400u16, message: "only a workflow's `run` or a target with an idempotency key names an invocation" },
+        _ => fail .Invalid { message: "only a workflow's `run` or a target with an idempotency key names an invocation" },
     }
     if t.scope is .Some(scope) { out.push(",\"scope\":${std.json.encode<str>(scope)}") }
     out.push("}")

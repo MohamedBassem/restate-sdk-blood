@@ -264,7 +264,7 @@ let so_far = restate.Ingress.peek(signup)?    // .None while it runs
 let verified = restate.Ingress.wait(signup)?
 ```
 
-A failure is a `restate.IngressError`: `Terminal` when the handler failed, `Refused` when Restate did, `Unreachable` when no answer came, and `BadReply` when the answer has another type. Nothing is retried for you. If `Unreachable` has `maybe_sent`, or `Refused` has a 5xx code, the handler may have started. Repeat such a request only if it has an idempotency key or runs a workflow.
+A failure is a `restate.IngressError`: `Terminal` when the handler failed, `Refused` when Restate did, `Invalid` when the request couldn't be sent as it is, such as with a bad header or URL, `Unreachable` when no answer came, and `BadReply` when the answer has another type. Nothing is retried for you. If `Unreachable` has `maybe_sent`, or `Refused` has a 5xx code, the handler may have started. Repeat such a request only if it has an idempotency key or runs a workflow.
 
 `IngressOptions` also has `with_bearer(token)`, `with_header`, `with_timeout` and `with_max_reply`. An answer over 64 MiB is a `BadReply` unless you raise that last one. `Ingress.Live` opens a connection for each request. To reuse connections, provide an `http.Client` from Blood's `http` package along with `Ingress.Over`, which takes the same options. In your own tests, provide a layer of your own for `restate.Ingress`.
 

@@ -44,7 +44,7 @@ test "targets name invocations that already started" {
     assert Order.Target.run("k\"1").with_scope("s").ingress_json()? == "{\"target\":\"workflow\",\"workflowName\":\"Order\",\"workflowKey\":\"k\\\"1\",\"scope\":\"s\"}"
     assert Cart.Target.add("k").with_idempotency_key("once").ingress_json()? ==
         "{\"target\":\"idempotentInvocation\",\"service\":\"store.Cart\",\"handler\":\"add\",\"idempotencyKey\":\"once\",\"key\":\"k\"}"
-    assert (try Order.Target.status("k").ingress_json()) is .Err(IngressError.Refused { .. })
+    assert (try Order.Target.status("k").ingress_json()) is .Err(IngressError.Invalid { .. })
 }
 
 /// What a call and a peek make of an answer.
@@ -99,6 +99,9 @@ test "only failures before the request count as not sent" {
         (.Tls { kind: .Closed, detail: "" }, true),
         (.Tls { kind: .Protocol, detail: "" }, true),
         (.BadRedirect { detail: "" }, true),
+        // The URL and its scheme were fine, so these are about where a redirect leads.
+        (.InvalidUrl { detail: "" }, true),
+        (.Insecure, true),
         (.Timeout { phase: .Connect }, false),
         (.Timeout { phase: .Total }, true),
         (.Transport { detail: "" }, true),
@@ -110,6 +113,23 @@ test "only failures before the request count as not sent" {
             assert got is .Err(IngressError.Unreachable { maybe_sent, .. }) && maybe_sent == sent
         }
     }
+}
+
+/// What a call to `url` through the program's own client gives if that fails with `kind`.
+fn fails_with(url: str, kind: http.RequestError) -> Result<u64, IngressError> {
+    let config = http.ClientStubConfig { default_reply: .Some(http.StubReply.Err { kind: kind.clone() }) }
+    provide { http.Client.Stub(move config), Ingress.Over(IngressOptions.url(url)) } { try Ingress.call(Cart.Request.count("k")) }
+}
+
+test "a request that can't be sent is invalid" {
+    for url in ["", "localhost:8080", "ftp://example.com", "http://example.com:99999", "https://ann:s3cret@example.com"] {
+        // Checked before the client gets it, whose own errors could also be about a redirect.
+        assert fails_with(url, .Cancelled) is .Err(IngressError.Invalid { message }) && !message.contains("s3cret")
+    }
+    assert fails_with("http://example.com", .Insecure) is .Err(IngressError.Invalid { .. })
+    assert fails_with("https://example.com", .InvalidHeader { err: .EmptyBearerToken }) is .Err(IngressError.Invalid { .. })
+    // Without redirects, the client can only mean the request.
+    assert is_invalid(.InvalidUrl { detail: "" }, false, false) && is_invalid(.Insecure, false, false)
 }
 
 test "errors don't repeat a password from the URL" {
@@ -129,7 +149,7 @@ test "errors name the server, but not the credentials" {
     for (url, want) in cases {
         let authority = url[8..url.len() - 8]
         let err = http.ClientError.Request { method: http.Method.Post, url: url.clone(), kind: .Transport { detail: "${url} ${authority}" } }
-        let got = describe(url, err)
+        let got = without_credentials(url, err.describe())
         assert got.contains(want) && !got.contains("s3cret")
     }
 }
@@ -157,7 +177,7 @@ test "repeated headers all arrive, and a request's own replace the options'" {
     assert sent_headers(plain.clone().with_header("Authorization", "x").with_bearer("a").with_bearer("b"), count, "authorization")? == ["Bearer b"]
     assert sent_headers(plain.clone().with_bearer("a").with_header("authorization", "x"), count, "authorization")? == ["x"]
     for token in ["", "a b", "a\n"] {
-        assert (try sent_headers(plain.clone().with_bearer(token), count, "authorization")) is .Err(IngressError.Unreachable { maybe_sent: false, .. })
+        assert (try sent_headers(plain.clone().with_bearer(token), count, "authorization")) is .Err(IngressError.Invalid { .. })
     }
 }
 
@@ -178,6 +198,6 @@ test "any http.Client will do" {
         assert Ingress.call(Cart.Request.count("k"))? == 3
     }
     provide { http.Client.Stub(http.ClientStubConfig {}), Ingress.Over(IngressOptions.url("https://example.com").with_header("bad name", "x")) } {
-        assert (try Ingress.call(Cart.Request.count("k"))) is .Err(IngressError.Unreachable { maybe_sent: false, .. })
+        assert (try Ingress.call(Cart.Request.count("k"))) is .Err(IngressError.Invalid { .. })
     }
 }
