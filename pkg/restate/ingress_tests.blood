@@ -24,6 +24,9 @@ test "requests become paths, headers and bodies" {
         let _ = Ingress.send(Request.unit<i64>(Target.service("Mail", "deliver"), 1))?
         Ingress.call(Order.Request.run("k"))?
         Ingress.resolve_awakeable("sign_1", "yes")?
+        // Too short a delay is none, and a key can't climb out of its path.
+        let _ = Ingress.send_after(Cart.Request.count(".."), std.time.Duration { ns: 999_999 })?
+        let _ = Ingress.send(Cart.Request.count(".").with_header("Idempotency-Key", "a").with_idempotency_key("b"))?
     }
     let got = seen.with_mutex { mut all => all.clone() }
     assert got == [
@@ -32,6 +35,8 @@ test "requests become paths, headers and bodies" {
         "/restate/send/Mail/deliver||1",
         "/restate/call/Order/k/run||",
         "/restate/awakeables/sign_1/resolve||\"yes\"",
+        "/restate/send/store.Cart/%2E%2E/itemCount||",
+        "/restate/send/store.Cart/%2E/itemCount|idempotency-key=b;|",
     ]
 }
 
@@ -112,6 +117,47 @@ test "errors don't repeat a password from the URL" {
         provide { http.Client.Stub(http.ClientStubConfig {}), Ingress.Over(IngressOptions.url("https://ann:${password}@example.com")) } {
             assert (try Ingress.call(Cart.Request.count("k"))) is .Err(err) && !"${err}".contains("s3cret")
         }
+    }
+}
+
+test "errors name the server, but not the credentials" {
+    // What the client says about a URL, and about its authority alone.
+    let cases = [
+        ("https://example.com/@tenant", "https://example.com/@tenant example.com"),
+        ("https://ann:s3cret@example.com/@tenant", "https://...@tenant ...@example.com"),
+    ]
+    for (url, want) in cases {
+        let authority = url[8..url.len() - 8]
+        let err = http.ClientError.Request { method: http.Method.Post, url: url.clone(), kind: .Transport { detail: "${url} ${authority}" } }
+        let got = describe(url, err)
+        assert got.contains(want) && !got.contains("s3cret")
+    }
+}
+
+/// The headers called `name` that a call sends.
+fn sent_headers(options: IngressOptions, request: Request<u64>, name: str) -> Vec<str> fails { IngressError } {
+    let config = http.ClientStubConfig { default_reply: .Some(http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("3") }) }
+    provide { http.Client.Stub(move config), Ingress.Over(options.clone()) } {
+        let _ = Ingress.call(request)?
+        let requests = http.ClientStubCtrl.requests()
+        [std.text.from_utf8_lossy(h.value) for h in requests[0].headers.entries() if same_name(h.name, name)]
+    }
+}
+
+test "repeated headers all arrive, and a request's own replace the options'" {
+    let plain = IngressOptions.url("https://example.com")
+    let options = plain.clone().with_header("x-tag", "o1").with_header("X-Tag", "o2")
+    let count = Cart.Request.count("k")
+    assert sent_headers(options, count, "x-tag")? == ["o1", "o2"]
+    assert sent_headers(options, count.clone().with_header("x-tag", "a").with_header("x-tag", "b"), "x-tag")? == ["a", "b"]
+    let add = Request.json<str, u64>(Target.object("Cart", "k", "add"), "pen")
+    assert sent_headers(plain, add, "content-type")? == ["application/json"]
+    assert sent_headers(plain, add.clone().with_header("Content-Type", "text/plain"), "content-type")? == ["text/plain"]
+    // Of the ways to authenticate, the last one counts.
+    assert sent_headers(plain.clone().with_header("Authorization", "x").with_bearer("a").with_bearer("b"), count, "authorization")? == ["Bearer b"]
+    assert sent_headers(plain.clone().with_bearer("a").with_header("authorization", "x"), count, "authorization")? == ["x"]
+    for token in ["", "a b", "a\n"] {
+        assert (try sent_headers(plain.clone().with_bearer(token), count, "authorization")) is .Err(IngressError.Unreachable { maybe_sent: false, .. })
     }
 }
 

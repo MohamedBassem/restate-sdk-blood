@@ -12,7 +12,8 @@ namespace restate
 
 /// A connection to Restate's ingress. [[Ingress.Live]] is the real one; a test can provide its own.
 pub shareable service Ingress {
-    /// Posts `body` to `path`, which starts with `/`, and returns the answer whatever its status.
+    /// Posts `body` to `path`, which starts with `/`, and returns the answer whatever its status. A `body`
+    /// that isn't empty is JSON, unless `headers` have a `content-type`.
     fn post(path: str, headers: [Header], body: [u8]) -> IngressResponse fails { IngressError };
 }
 
@@ -23,7 +24,7 @@ pub struct IngressResponse { pub status: u16, pub headers: Vec<Header> = [], pub
 @derive(Eq, Show)
 pub enum IngressError {
     /// The handler ended with this [[Error]] `.Terminal`. Restate won't run it again.
-    Terminal { code: u16, message: str, metadata: Vec<(str, str)> },
+    Terminal { code: u16, message: str, metadata: Vec<(str, str)> = [] },
     /// Restate itself refused, with this HTTP status: there is no such handler, say, or it is private.
     /// After a 5xx the handler may still run.
     Refused { code: u16, message: str },
@@ -37,6 +38,7 @@ pub enum IngressError {
 /// Where the ingress is, and what to send along with every request.
 pub struct IngressOptions {
     priv url: str,
+    priv bearer: Option<str>,
     priv headers: Vec<Header>,
     priv timeout_ms: u64,
     priv max_reply: u64,
@@ -46,19 +48,24 @@ pub struct IngressOptions {
 pub fn IngressOptions.url(url: str) -> IngressOptions {
     let end = url.len()
     while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
-    IngressOptions { url: url[..end].clone(), headers: [], timeout_ms: 0, max_reply: 67_108_864 }
+    IngressOptions { url: url[..end].clone(), bearer: .None, headers: [], timeout_ms: 0, max_reply: 67_108_864 }
 }
 
-/// Authenticates with `token`, as Restate Cloud requires.
-pub fn IngressOptions.with_bearer(move o: IngressOptions, token: str) -> IngressOptions { o.with_header("authorization", "Bearer ${token}") }
+/// Authenticates with `token`, as Restate Cloud requires. Requests fail if it is empty or has whitespace.
+pub fn IngressOptions.with_bearer(move o: IngressOptions, token: str) -> IngressOptions {
+    o.headers = without_header(o.headers, "authorization")
+    o.bearer = .Some(token.clone())
+    o
+}
 
+/// Repeating a `name` sends every value. A request's own headers replace these.
 pub fn IngressOptions.with_header(move o: IngressOptions, name: str, value: str) -> IngressOptions {
     o.headers.push(Header { name: name.clone(), value: value.clone() })
     o
 }
 
 /// Gives up on an answer after `timeout`, which leaves the handler running. The default is about three
-/// weeks, since a handler may take days.
+/// weeks, since a handler may take days. The shortest is a millisecond, even if `timeout` is zero or less.
 pub fn IngressOptions.with_timeout(move o: IngressOptions, timeout: std.time.Duration) -> IngressOptions {
     o.timeout_ms = if timeout.ns > 1_000_000 { (timeout.ns / 1_000_000).to_u64() } else { 1 }
     o
@@ -71,18 +78,21 @@ pub fn IngressOptions.with_max_reply(move o: IngressOptions, bytes: u64) -> Ingr
     o
 }
 
-/// The user name and password in the URL, or empty. The HTTP client refuses such a URL.
-priv fn IngressOptions.credentials(o: IngressOptions) -> str {
-    let start = try { o.url.find("://")? + 3 } catch { NotFound {} => 0 }
-    // Up to the last `@`, since a password may well have a `/` or an `@` that isn't escaped.
-    let end = try { std.text.rfind(o.url, "@")? } catch { NotFound {} => 0 }
-    if end <= start { "" } else { o.url[start..end].clone() }
-}
-
-/// What went wrong, without the credentials.
-priv fn describe(options: IngressOptions, err: http.ClientError) -> str {
-    let secret = options.credentials()
-    if secret.is_empty() { err.describe() } else { err.describe().replace(secret, "...") }
+/// What went wrong, without the user name and password that `url` may have. The HTTP client refuses such a URL.
+priv fn describe(url: str, err: http.ClientError) -> str {
+    let out = err.describe()
+    let start = try { url.find("://")? + 3 } catch { NotFound {} => 0 }
+    let slash = start
+    while slash < url.len() && url.byte(slash) != '/' { slash += 1 }
+    // Without either of these it is only a host, and an `@` after it belongs to the path.
+    if !url[start..slash].contains("@") && !url[start..slash].contains(":") { return out }
+    // A password may well have a `/` or an `@` that isn't escaped, so any `@` could be the one that ends it.
+    let end = url.len()
+    while end > start + 1 {
+        end -= 1
+        if url.byte(end) == '@' { out = out.replace(url[start..end], "...") }
+    }
+    out
 }
 
 /// Reaches the ingress over HTTP, with a new connection for each request.
@@ -109,8 +119,9 @@ priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [
     if body.len() > 0 { request = request.with_bytes_body(body.to_vec()) }
     try {
         if body.len() > 0 { request = request.with_header("content-type", "application/json")? }
-        for h in options.headers { request = request.with_header(h.name, h.value)? }
-        for h in headers { request = request.with_header(h.name, h.value)? }
+        if options.bearer is .Some(token) { request = request.with_bearer(token)? }
+        request = with_headers(move request, options.headers)?
+        request = with_headers(move request, headers)?
     } catch { bad => fail .Unreachable { message: "bad header: ${bad}", maybe_sent: false } }
     try {
         let got = http.Client.execute(request)?
@@ -118,11 +129,26 @@ priv fn post_http(options: IngressOptions, path: str, headers: [Header], body: [
         IngressResponse { status: got.status, headers: received, body: move got.body }
     } catch {
         err => fail match err {
-            http.ClientError.Request { kind, .. } => IngressError.Unreachable { message: describe(options, err), maybe_sent: maybe_sent(kind) },
-            http.ClientError.Response { .. } => IngressError.BadReply { message: describe(options, err) },
+            http.ClientError.Request { kind, .. } => IngressError.Unreachable { message: describe(options.url, err), maybe_sent: maybe_sent(kind) },
+            http.ClientError.Response { .. } => IngressError.BadReply { message: describe(options.url, err) },
         },
     }
 }
+
+/// Adds all of `headers`, in place of those of the same name that `request` already has.
+priv fn with_headers(move request: http.ClientRequest, headers: [Header]) -> http.ClientRequest fails { http.InvalidHeader } {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let repeated = false
+        for earlier in headers[..i] { if same_name(earlier.name, h.name) { repeated = true } }
+        request = if repeated { request.with_added_header(h.name, h.value)? } else { request.with_header(h.name, h.value)? }
+    }
+    request
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+priv fn without_header(headers: [Header], name: str) -> Vec<Header> { [h.clone() for h in headers if !same_name(h.name, name)] }
 
 /// False only for what is certain to come before the request. A TLS connection can also break after it, and a
 /// client that follows redirects has sent it by then.
@@ -149,10 +175,11 @@ pub fn Ingress.send<O, D: std.Copy>(request: Request<O, D>) -> Submitted<O, D> n
     submit<O, D>(request, request.target.ingress_path("send"))?
 }
 
-/// [[Ingress.send]] for delivery after `delay`. A nonpositive delay sends immediately.
+/// [[Ingress.send]] for delivery after `delay`. A delay under a millisecond sends immediately.
 pub fn Ingress.send_after<O, D: std.Copy>(request: Request<O, D>, delay: std.time.Duration) -> Submitted<O, D> needs { Ingress } fails { IngressError } {
     let path = request.target.ingress_path("send")
-    if delay.ns > 0 { path.push("?delay=${delay.ns / 1_000_000}ms") }
+    let ms = delay.ns / 1_000_000
+    if ms > 0 { path.push("?delay=${ms}ms") }
     submit<O, D>(request, path)?
 }
 
@@ -178,7 +205,8 @@ priv fn submit<O, D: std.Copy>(request: Request<O, D>, path: str) -> Submitted<O
 
 // ── Results of running invocations ──────────────────────────────────────────────────────────
 
-/// Waits for the response of what [[Ingress.send]] started. To wait again, or elsewhere, use [[Ingress.attach]].
+/// Waits for the response of what [[Ingress.send]] started. It can wait again, say after a timeout. Elsewhere, use
+/// [[Ingress.attach]] with the `id`.
 pub fn Ingress.wait<O, D: ReplyDecoder<O>>(submitted: Submitted<O, D>) -> O needs { Ingress } fails { IngressError } {
     decode_answer<O, D>(submitted.decoder, answered(by_target("attach", invocation_json(submitted.id))?)?)?
 }
@@ -229,6 +257,9 @@ priv const NOT_READY: u16 = 470u16
 
 /// `text` as one segment of a path, even if it has a `/`.
 priv fn segment(text: str) -> str {
+    // On the way to Restate, a proxy may resolve these. Escaping stops only those that don't decode first.
+    if text == "." { return "%2E" }
+    if text == ".." { return "%2E%2E" }
     let out = ""
     std.enc.push_percent(mut out, text, .Component)
     out
@@ -245,8 +276,13 @@ fn Target.ingress_path(t: Target, verb: str) -> str {
 
 fn Target.ingress_headers(t: Target) -> Vec<Header> {
     let out = t.headers.clone()
-    if t.idempotency_key is .Some(key) { out.push(Header { name: "idempotency-key", value: key.clone() }) }
-    if t.limit_key is .Some(key) { out.push(Header { name: "x-restate-limit-key", value: key.clone() }) }
+    // Each has one value, so it replaces a plain header of that name.
+    for (name, value) in [("idempotency-key", t.idempotency_key.clone()), ("x-restate-limit-key", t.limit_key.clone())] {
+        if value is .Some(key) {
+            out = without_header(out, name)
+            out.push(Header { name: name.clone(), value: key.clone() })
+        }
+    }
     out
 }
 

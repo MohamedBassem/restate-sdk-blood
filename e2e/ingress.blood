@@ -15,7 +15,7 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
     // Calls, with and without input and output.
     let pair = restate.Ingress.call(Suite.Request.echo(Pair { left: "é", right: [1, -2], note: .None }))?
     expect(pair.left == "é" && pair.right == [1, -2] && pair.note is .None, "echo")?
-    for key in [k.clone(), "..", "%2F"] { expect_same(restate.Ingress.call(Store.Request.key_is(key))?, key)? }
+    for key in [k.clone(), ".", "..", "%2F"] { expect_same(restate.Ingress.call(Store.Request.key_is(key))?, key)? }
     restate.Ingress.call(Store.Request.put(k, "v"))?
     expect_same(restate.Ingress.call(Store.Request.get(k))?, .Some("v"))?
     expect_same(restate.Ingress.call(Suite.Request.headers().with_header("x-test", "yes"))?, "yes")?
@@ -36,7 +36,8 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
     expect(nap.is_new && nap.id.starts_with("inv_"), "send")?
     expect_same(restate.Ingress.peek(nap)?, .None)?
     expect_same(restate.Ingress.wait(nap)?, "rested")?
-    expect(std.sys.Clock.now() - started >= 1_000_000_000, "the delay was ignored")?
+    // Less than the full second, since Restate and the handler round to milliseconds.
+    expect(std.sys.Clock.now() - started >= 800_000_000, "the delay was ignored")?
     expect_same(restate.Ingress.peek(nap)?, .Some("rested"))?
     expect_same(restate.Ingress.attach<str>(nap.id)?, "rested")?
     let nothing = restate.Ingress.send(Suite.Request.rest())?
@@ -77,8 +78,12 @@ fn check_ingress(k: str, once: str) needs { restate.Ingress, std.sys.Clock } fai
     expect((try restate.Ingress.call(wrong)) is .Err(restate.IngressError.BadReply { .. }), "a reply of another type")?
 }
 
-priv fn wait_for_value(key: str) -> str needs { restate.Ingress } fails { restate.IngressError, Unexpected } {
-    for _ in 0..200 { if restate.Ingress.call(Store.Request.get(key))? is .Some(id) { return id } }
+priv fn wait_for_value(key: str) -> str needs { restate.Ingress, std.sys.Clock } fails { restate.IngressError, Unexpected } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 15_000_000_000 {
+        if restate.Ingress.call(Store.Request.get(key))? is .Some(id) { return id }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
     fail Unexpected { what: "no awakeable" }
 }
 
