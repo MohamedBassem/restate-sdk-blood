@@ -70,6 +70,7 @@ pub trait Writer {
     fn put_u64(&mut self, v: u64);
     fn put_str(&mut self, v: &str);
     fn put_opt_str(&mut self, v: Option<&str>);
+    fn put_pairs(&mut self, v: &[(String, String)]);
 }
 
 impl Writer for Vec<u8> {
@@ -93,6 +94,13 @@ impl Writer for Vec<u8> {
         self.put_u8(v.is_some() as u8);
         if let Some(v) = v {
             self.put_str(v);
+        }
+    }
+    fn put_pairs(&mut self, v: &[(String, String)]) {
+        self.put_u32(v.len() as u32);
+        for (name, value) in v {
+            self.put_str(name);
+            self.put_str(value);
         }
     }
 }

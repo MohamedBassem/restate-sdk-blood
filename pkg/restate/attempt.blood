@@ -74,10 +74,12 @@ priv fn Context.begin(mut ctx: Context) -> HandlerInput needs { Runtime } fails 
     ctx.outlet.send(.Head { status, headers })
     while !ctx.vm.is_ready()? { ctx.pump()? }
 
-    let Input { id, key, seed, headers: sent, idempotency_key, body } = ctx.vm.input()?
+    let Input { id, key, seed, headers: sent, idempotency_key, scope, limit_key, body } = ctx.vm.input()?
     ctx.id = id
     ctx.headers = sent
     ctx.idempotency_key = idempotency_key
+    ctx.scope = scope
+    ctx.limit_key = limit_key
     ctx.rng = std.rand.seeded(seed)
     HandlerInput { key, body }
 }
@@ -125,10 +127,10 @@ priv fn Context.finish(mut ctx: Context, got: Result<Vec<u8>, Error>) needs { Ru
             ok(Runtime.write_output(ctx.vm.raw, 0, bytes))?
             ok(Runtime.end(ctx.vm.raw))?
         },
-        .Err(Error.Terminal { code, message }) => {
+        .Err(Error.Terminal { code, message, metadata }) => {
             // Zero would read as success in the shim.
             let failure = if code == 0u16 { 500u16 } else { code }
-            ok(Runtime.write_output(ctx.vm.raw, failure.to_u32(), message))?
+            ok(Runtime.write_output(ctx.vm.raw, failure.to_u32(), failure_payload(message, metadata)))?
             ok(Runtime.end(ctx.vm.raw))?
         },
         .Err(Error.Retryable { message, after_ms }) => {

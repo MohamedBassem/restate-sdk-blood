@@ -115,6 +115,14 @@ unsafe fn with(vm: u64, call: impl FnOnce(&mut CoreVM, &mut Vec<u8>) -> Outcome)
     handle.settle(outcome)
 }
 
+fn put_headers(out: &mut Vec<u8>, headers: &[Header]) {
+    out.put_u32(headers.len() as u32);
+    for h in headers {
+        out.put_str(&h.key);
+        out.put_str(&h.value);
+    }
+}
+
 fn put_value(out: &mut Vec<u8>, value: Option<Value>) {
     match value {
         None => out.put_u8(0),
@@ -127,6 +135,7 @@ fn put_value(out: &mut Vec<u8>, value: Option<Value>) {
             out.put_u8(3);
             out.put_u16(f.code);
             out.put_str(&f.message);
+            out.put_pairs(&f.metadata);
         }
         Some(Value::StateKeys(keys)) => {
             out.put_u8(4);
@@ -140,16 +149,26 @@ fn put_value(out: &mut Vec<u8>, value: Option<Value>) {
     }
 }
 
-/// `failure_code == 0` means success carrying `payload`; otherwise `payload` is the message.
+/// `failure_code == 0` means success carrying `payload`; otherwise see [`failure`].
 unsafe fn value(failure_code: u32, ptr: *const u8, len: usize) -> Outcome<NonEmptyValue> {
-    if failure_code == 0 {
-        return Ok(NonEmptyValue::Success(bytes(ptr, len).to_vec().into()));
-    }
-    Ok(NonEmptyValue::Failure(TerminalFailure {
-        code: u16::try_from(failure_code).map_err(|_| Failure::Argument)?,
-        message: string(ptr, len)?,
-        metadata: vec![],
-    }))
+    let payload = bytes(ptr, len);
+    Ok(if failure_code == 0 {
+        NonEmptyValue::Success(payload.to_vec().into())
+    } else {
+        NonEmptyValue::Failure(failure(failure_code, payload)?)
+    })
+}
+
+/// Reads a failure's payload: `message: str, metadata: count, (str, str)...`.
+fn failure(code: u32, payload: &[u8]) -> Outcome<TerminalFailure> {
+    let mut r = Reader::new(payload);
+    let failure = TerminalFailure {
+        code: u16::try_from(code).map_err(|_| Failure::Argument)?,
+        message: r.string()?,
+        metadata: r.pairs()?,
+    };
+    r.finish()?;
+    Ok(failure)
 }
 
 fn read_target(raw: &[u8]) -> Outcome<Target> {
@@ -170,6 +189,29 @@ fn read_target(raw: &[u8]) -> Outcome<Target> {
             })
             .collect(),
         affinity: DeploymentAffinity::None,
+    };
+    r.finish()?;
+    Ok(target)
+}
+
+/// `0, id` | `1, workflow, key, scope?` | `2, service, key?, handler, idempotency key, scope?`
+fn read_attach_target(raw: &[u8]) -> Outcome<AttachInvocationTarget> {
+    let mut r = Reader::new(raw);
+    let target = match r.u8()? {
+        0 => AttachInvocationTarget::InvocationId(r.string()?),
+        1 => AttachInvocationTarget::WorkflowId {
+            name: r.string()?,
+            key: r.string()?,
+            scope: r.option(Reader::string)?,
+        },
+        2 => AttachInvocationTarget::IdempotencyId {
+            service_name: r.string()?,
+            service_key: r.option(Reader::string)?,
+            handler_name: r.string()?,
+            idempotency_key: r.string()?,
+            scope: r.option(Reader::string)?,
+        },
+        _ => return Err(Failure::Argument),
     };
     r.finish()?;
     Ok(target)
@@ -304,11 +346,7 @@ pub unsafe extern "C" fn rsb_vm_response_head(vm: u64) -> i32 {
     with(vm, |core, out| {
         let head = core.get_response_head();
         out.put_u16(head.status_code);
-        out.put_u32(head.headers.len() as u32);
-        for h in &head.headers {
-            out.put_str(&h.key);
-            out.put_str(&h.value);
-        }
+        put_headers(out, &head.headers);
         Ok(())
     })
 }
@@ -468,8 +506,8 @@ pub unsafe extern "C" fn rsb_vm_take_notification(vm: u64, handle: u32) -> i32 {
 
 // --- Syscalls
 
-/// Scratch: `id, key: str, seed: u64, count: u32, headers, idempotency_key: opt str`, then the
-/// input payload up to the end.
+/// Scratch: `id, key: str, seed: u64, count: u32, headers`, `idempotency_key, scope, limit_key:
+/// opt str`, then the input payload up to the end.
 ///
 /// # Safety
 /// `vm` must be live.
@@ -480,12 +518,10 @@ pub unsafe extern "C" fn rsb_vm_sys_input(vm: u64) -> i32 {
         out.put_str(&input.invocation_id);
         out.put_str(&input.key);
         out.put_u64(input.random_seed);
-        out.put_u32(input.headers.len() as u32);
-        for h in &input.headers {
-            out.put_str(&h.key);
-            out.put_str(&h.value);
-        }
+        put_headers(out, &input.headers);
         out.put_opt_str(input.idempotency_key.as_deref());
+        out.put_opt_str(input.scope.as_deref());
+        out.put_opt_str(input.limit_key.as_deref());
         out.extend_from_slice(&input.input);
         Ok(())
     })
@@ -730,19 +766,76 @@ pub unsafe extern "C" fn rsb_vm_cancel_invocation(vm: u64, id: *const u8, len: u
     })
 }
 
+/// Waits for the result of the invocation that `target` names, see [`read_attach_target`].
+///
 /// # Safety
-/// `vm` must be live, `id` readable for `len` bytes, and `handle` writable.
+/// `vm` must be live, `target` readable for `len` bytes, and `handle` writable.
 #[no_mangle]
 pub unsafe extern "C" fn rsb_vm_attach_invocation(
     vm: u64,
-    id: *const u8,
+    target: *const u8,
     len: usize,
     handle: *mut u32,
 ) -> i32 {
     with(vm, |core, _| {
-        *handle = core
-            .sys_attach_invocation(AttachInvocationTarget::InvocationId(string(id, len)?))?
-            .into();
+        let target = read_attach_target(bytes(target, len))?;
+        *handle = core.sys_attach_invocation(target)?.into();
+        Ok(())
+    })
+}
+
+/// Reads that result as it is now: void while the invocation runs.
+///
+/// # Safety
+/// Same as [`rsb_vm_attach_invocation`].
+#[no_mangle]
+pub unsafe extern "C" fn rsb_vm_invocation_output(
+    vm: u64,
+    target: *const u8,
+    len: usize,
+    handle: *mut u32,
+) -> i32 {
+    with(vm, |core, _| {
+        let target = read_attach_target(bytes(target, len))?;
+        *handle = core.sys_get_invocation_output(target)?.into();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `vm` must be live, `name` readable for `len` bytes, and `handle` writable.
+#[no_mangle]
+pub unsafe extern "C" fn rsb_vm_signal(
+    vm: u64,
+    name: *const u8,
+    len: usize,
+    handle: *mut u32,
+) -> i32 {
+    with(vm, |core, _| {
+        *handle = core.create_signal_handle(string(name, len)?)?.into();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `vm` must be live and the buffers readable for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn rsb_vm_complete_signal(
+    vm: u64,
+    id: *const u8,
+    id_len: usize,
+    name: *const u8,
+    name_len: usize,
+    failure_code: u32,
+    payload: *const u8,
+    payload_len: usize,
+) -> i32 {
+    with(vm, |core, _| {
+        core.sys_complete_signal(
+            string(id, id_len)?,
+            string(name, name_len)?,
+            value(failure_code, payload, payload_len)?,
+        )?;
         Ok(())
     })
 }
@@ -763,8 +856,8 @@ pub const RUN_SUCCESS: u32 = 0;
 pub const RUN_TERMINAL: u32 = 1;
 pub const RUN_RETRYABLE: u32 = 2;
 
-/// Proposes the outcome of a run. `payload` is the result, or the message when `kind` is a
-/// failure; `policy` decides whether a retryable failure is tried again.
+/// Proposes the outcome of a run. `payload` is the result, a [`failure`] when `kind` is terminal, or
+/// the message when it is retryable; `policy` decides whether a retryable failure is tried again.
 ///
 /// # Safety
 /// `vm` must be live and the buffers readable for their lengths.
@@ -783,11 +876,9 @@ pub unsafe extern "C" fn rsb_vm_propose_run(
     with(vm, |core, _| {
         let result = match kind {
             RUN_SUCCESS => RunExitResult::Success(bytes(payload, payload_len).to_vec().into()),
-            RUN_TERMINAL => RunExitResult::TerminalFailure(TerminalFailure {
-                code: u16::try_from(code).map_err(|_| Failure::Argument)?,
-                message: string(payload, payload_len)?,
-                metadata: vec![],
-            }),
+            RUN_TERMINAL => {
+                RunExitResult::TerminalFailure(failure(code, bytes(payload, payload_len))?)
+            }
             RUN_RETRYABLE => RunExitResult::RetryableFailure {
                 attempt_duration: Duration::from_millis(attempt_ms),
                 error: retryable(code, string(payload, payload_len)?, 0, 0)?,
@@ -890,6 +981,28 @@ mod tests {
         assert!(read_target(&ok[..ok.len() - 1]).is_err());
         ok.push(0);
         assert!(read_target(&ok).is_err());
+
+        let mut attach = vec![2];
+        for part in ["svc", "handler", "once"] {
+            if part == "handler" {
+                attach.put_opt_str(None);
+            }
+            attach.put_str(part);
+        }
+        attach.put_opt_str(Some("tenant"));
+        assert!(matches!(
+            read_attach_target(&attach),
+            Ok(AttachInvocationTarget::IdempotencyId { service_key: None, scope: Some(s), .. }) if s == "tenant"
+        ));
+        assert!(read_attach_target(&[3]).is_err());
+
+        let mut failed = Vec::new();
+        failed.put_str("declined");
+        failed.put_pairs(&[("reason".into(), "funds".into())]);
+        let got = failure(402, &failed).ok().unwrap();
+        assert_eq!((got.code, got.metadata.len()), (402, 1));
+        assert!(failure(402, b"declined").is_err());
+
         // A huge count over an empty buffer must fail without allocating for it.
         assert!(Reader::new(&u32::MAX.to_le_bytes()).pairs().is_err());
     }

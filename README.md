@@ -4,7 +4,7 @@ Write [Restate](https://restate.dev) services, virtual objects and workflows in 
 
 The protocol work happens in [`restate-sdk-shared-core`](https://github.com/restatedev/sdk-shared-core), the Rust state machine behind Restate's Python, Rust and other SDKs. This repository adds a small C interface to it, and a Blood package with the durable calls, an HTTP/2 server and a derive.
 
-This is an experiment on a pre-alpha language. It works with Blood 0.0.19, shared core 9.0.0 and Restate server 1.8.1, on macOS arm64. I haven't tried anything else.
+This is an experiment on a pre-alpha language. It works with Blood 0.0.19, shared core 9.0.0 and Restate server 1.8.1, on macOS arm64 and on Linux. I haven't tried anything else.
 
 ```blood
 namespace greeter
@@ -39,6 +39,7 @@ fn main() fails { std.sys.IoError } {
 You need Blood 0.0.19, a Rust toolchain and `restate-server`.
 
 ```sh
+blood pkg fetch                               # downloads Blood's HTTP package
 ./scripts/build-core.sh                       # builds the Rust part into pkg/restate/lib
 blood build examples/greeter -o target/greeter
 ./target/greeter &
@@ -88,9 +89,41 @@ For a service `T`, the derive writes:
 | `T.Client.op(mut ctx, input)` | calls a handler and waits |
 | `T.Start.op(mut ctx, input)` | calls a handler and returns a `Call` to wait on later |
 | `T.Send.op(mut ctx, input)` | sends a one-way message |
-| `T.Target.op()` | names a handler, for `ctx.send_after` and idempotency keys |
+| `T.Target.op()` | names a handler, for `ctx.send_after`, idempotency keys, scopes and attaching |
 
 Here `ctx` is a plain `Context`. Objects and workflows take the key before the input, as in `Counter.Client.add(mut ctx, "ann", 1)?`.
+
+### Settings
+
+Two more annotations go on a service, or on a handler to override its service:
+
+```blood
+@derive(restate.Service)
+@restate.options(inactivity_timeout: "10m", journal_retention: "7d")
+@restate.retry(initial_interval: "100ms", factor: 2, max_interval: "1m", max_attempts: 10, on_max_attempts: "kill")
+pub shareable service Payments {
+    fn charge(mut ctx: restate.Context, order: Order) -> Receipt fails { restate.Error };
+    @restate.options(ingress_private: true)
+    fn refund(mut ctx: restate.Context, order: Order) fails { restate.Error };
+}
+```
+
+| `@restate.options` | Value |
+| --- | --- |
+| `inactivity_timeout`, `abort_timeout` | a time |
+| `journal_retention`, `idempotency_retention` | a time |
+| `workflow_retention` | a time, only on a workflow's `run` |
+| `ingress_private` | `true` if only other handlers may call it |
+| `lazy_state` | `true` to fetch state when it is read |
+
+| `@restate.retry` | Value |
+| --- | --- |
+| `initial_interval`, `max_interval` | a time |
+| `factor` | a number, in quotes when it has a fraction |
+| `max_attempts` | a number |
+| `on_max_attempts` | `"pause"` or `"kill"` |
+
+A time is a number and `ms`, `s`, `m`, `h` or `d`. Mistakes are compile errors. Whatever you leave out follows the server's configuration. A Restate server too old for a setting you use can't register the endpoint, and says so.
 
 ## Durable calls
 
@@ -98,9 +131,12 @@ Here `ctx` is a plain `Context`. Objects and workflows take the key before the i
 | --- | --- |
 | Side effects | `run`, `run_result`, `run_result_with` |
 | Time | `sleep`, `timer` |
-| Other handlers | `call`, `start_call`, `send`, `send_after`, `cancel`, `attach`, `id_of` |
+| Other handlers | `call`, `start_call`, `send`, `send_after`, `cancel`, `id_of` |
+| Running invocations | `attach`, `attach_target`, `peek_output`, `peek_output_target` |
 | Outside events | `awakeable`, `resolve_awakeable`, `reject_awakeable` |
-| Several at once | `wait`, `wait_unit`, `wait_timer`, `wait_any`, `wait_all` |
+| Messages to a running handler | `signal`, `resolve_signal`, `reject_signal` |
+| Waiting for one | `wait`, `wait_unit`, `wait_timer` |
+| Waiting for several | `wait_any`, `wait_any_ok`, `wait_all`, `wait_all_ok` |
 | Repeatable randomness | `random_u64`, `random_uuid` |
 
 These are on `Context`. The keyed contexts add:
@@ -117,11 +153,24 @@ These are on `Context`. The keyed contexts add:
 let receipt = ctx.run_result_with<str>("charge", restate.RetryPolicy.attempts(5)) { try charge(card) }?
 ```
 
+If the closure fails with a `Retryable` that has an `after_ms`, the next try waits that long instead of what the policy says. The policy's limits still apply.
+
+`wait_any` and `wait_all` count a failed call as done. `wait_any_ok` waits for the first success, and returns `.None` when everything failed. `wait_all_ok` stops at the first failure and raises it.
+
+`attach` waits for the result of an invocation that is already running, and `peek_output` returns `.None` while it runs. Both take an invocation id. With a target you can name a workflow by its key, or a call by its idempotency key:
+
+```blood
+let result = ctx.attach_target<str>(Signup.Target.run("ann"))?
+let earlier = ctx.peek_output_target<str>(Payments.Target.charge().with_idempotency_key("order-7"))?
+```
+
+`Target.with_scope` and `with_limit_key` place a call in a Restate scope, and `ctx.scope()` and `ctx.limit_key()` read them. Restate 1.8.1 needs `experimental-enable-vqueues` and `experimental-enable-protocol-v7` for this.
+
 ## Errors
 
 `restate.Error` has three variants.
 
-- `Terminal { code, message }` ends the invocation. The caller sees the code and message.
+- `Terminal { code, message, metadata }` ends the invocation. A calling handler sees all three. `metadata` is a list of names and values, and you can leave it out when you make the error.
 - `Retryable { message, after_ms }` makes Restate run the handler again.
 - `AttemptEnded` means this attempt is over, usually because Restate suspended it. Only the SDK raises it.
 
@@ -137,10 +186,10 @@ try { Payments.Client.charge(mut ctx, order)? } catch {
 ## Known limits
 
 - **A trap kills the process.** Blood can't catch an out-of-bounds index or an integer overflow, so one bad handler takes down every invocation in the process. Restate retries them once something restarts it. Run it under a supervisor.
-- **An active attempt can hold a thread.** One connection runs up to `Options.max_concurrent` attempts at once, 200 by default. Blood's thread pool stops growing at about 256. Suspended invocations cost nothing.
+- **An active attempt can hold a thread.** One connection runs up to `Options.max_concurrent` attempts at once, 200 by default. Blood's thread pool stops growing at about 256, or 16 per CPU if that is more. Suspended invocations cost nothing.
 - **No closures in a layer op that returns `str`.** Blood 0.0.19 refuses them with "a closure is second-class". Move the body to a plain function that `needs { restate.Runtime }` and call that. [`e2e/main.blood`](e2e/main.blood) does this in `gives_up`.
 - **Cleartext HTTP/2 only.** Put a proxy in front for TLS. There is no HTTP/1.1 and no Lambda support.
-- **JSON only.** Discovery doesn't include JSON schemas, so the Restate UI can't show the shape of your inputs. Per-handler timeouts and retention can't be set from code either.
+- **JSON only.** Discovery doesn't include JSON schemas, so the Restate UI can't show the shape of your inputs.
 
 To accept requests only from your own Restate server, pass its public key with `Options.port(9080).with_identity_key("publickeyv1_...")`.
 
@@ -151,7 +200,10 @@ cargo test --manifest-path core/Cargo.toml    # the C interface
 blood test pkg/restate                        # manifest, names, derive
 ./scripts/refused.py                          # code that must not compile
 blood build e2e -o target/e2e && ./scripts/e2e.py
+./scripts/e2e.py --experimental               # again with protocol 7, plus scopes
 ```
+
+CI runs all of this on Linux x86-64.
 
 `scripts/e2e.py` starts its own `restate-server` on free ports in a temporary directory and takes about 20 seconds. It also needs Python 3, `curl` and an `openssl` with Ed25519. It suspends invocations after 300 ms so that most cases also go through replay, and it stops and kills the endpoint with calls in flight.
 

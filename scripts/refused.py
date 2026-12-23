@@ -42,6 +42,12 @@ def service(derive, *handlers):
     return f"@derive(restate.{derive})\npub shareable service T {{\n{ops}}}\n"
 
 
+def annotated(on_service="", on_run="", on_other=""):
+    return (f"@derive(restate.Workflow)\n{on_service}\npub shareable service T {{\n"
+            f"    {on_run}\n    fn run(mut ctx: restate.WorkflowContext) fails {{ restate.Error }};\n"
+            f"    {on_other}\n    fn b(mut ctx: restate.SharedWorkflowContext) fails {{ restate.Error }};\n}}\n")
+
+
 SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (service("Service", ("a", "Context")), None),
     (service("Object", ("a", "ObjectContext"), ("b", "SharedObjectContext")), None),
@@ -51,6 +57,18 @@ SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (service("Object", ("a", "WorkflowContext")), "must be `mut ctx: restate.ObjectContext`"),
     (service("Workflow", ("run", "SharedWorkflowContext")), "must be `mut ctx: restate.WorkflowContext`"),
     (service("Workflow", ("run", "WorkflowContext"), ("b", "WorkflowContext")), "must take `mut ctx: restate.SharedWorkflowContext`"),
+    (annotated('@restate.options(abort_timeout: "1m")', '@restate.options(workflow_retention: "1d")', '@restate.retry(factor: 2, max_attempts: 1)'), None),
+    (annotated('@restate.options(timeout: "1m")'), "there is no setting `timeout`"),
+    (annotated('@restate.retry(abort_timeout: "1m")'), "there is no setting `abort_timeout`"),
+    (annotated('@restate.options(abort_timeout: "1 minute")'), "`abort_timeout` is a time like"),
+    (annotated("@restate.options(abort_timeout: 60)"), "`abort_timeout` is a time like"),
+    (annotated('@restate.options(ingress_private: "yes")'), "`ingress_private` is `true` or `false`"),
+    (annotated('@restate.options(workflow_retention: "1d")'), "belongs on a workflow's `run`"),
+    (annotated(on_other='@restate.options(workflow_retention: "1d")'), "belongs on a workflow's `run`"),
+    (annotated(on_run='@restate.options(idempotency_retention: "1d")'), "a `workflow_retention` instead"),
+    (annotated("@restate.retry(max_attempts: 0)"), "`max_attempts` is a number above 0"),
+    (annotated('@restate.retry(factor: "0.5")'), "`factor` is a number from 1"),
+    (annotated('@restate.retry(on_max_attempts: "stop")'), "`on_max_attempts` is"),
 ]
 
 

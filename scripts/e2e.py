@@ -2,13 +2,17 @@
 """Runs e2e/main.blood against a real restate-server (found on PATH) in a temporary directory.
 
 Builds nothing: run scripts/build-core.sh and `blood build e2e -o target/e2e` first.
-Usage: scripts/e2e.py [case ...]
+Usage: scripts/e2e.py [--experimental] [case ...]
+
+With --experimental the server runs service protocol 7 and scoped calls, which it leaves off by default.
 """
 import json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target" / "e2e"
+EXPERIMENTAL = "--experimental" in sys.argv
+ONLY = [a for a in sys.argv[1:] if not a.startswith("--")]
 
 
 def free_ports(n):
@@ -118,6 +122,15 @@ def case_run_failures():
     eq((status, got["message"]), (402, "card declined"))
 
 
+def case_run_retry_delay():
+    start = time.time()
+    eq(ok("Suite/delayed_run", 5), 3)
+    assert time.time() - start >= 1.2, "after_ms was ignored"
+    # The delay replaces the interval, not the limit.
+    status, got = call("Suite/delayed_run", 2)
+    eq((status, got["message"]), (500, "later"))
+
+
 def case_replay():
     eq(ok("Suite/run_once"), 1)
     eq(ok("Suite/deterministic"), True)
@@ -143,6 +156,58 @@ def case_calls():
     eq(ok("Suite/idempotent", key()), 10)
 
 
+def case_looks_twice():
+    eq(ok("Suite/looks_twice", key(), timeout=15), [True] * 4)
+
+
+def case_wait_ok():
+    eq(ok("Suite/any_ok", [-50, 900, 400]), 2)
+    eq(ok("Suite/any_ok", [-400, -50]), None)
+    eq(ok("Suite/any_ok", []), None)
+    eq(ok("Suite/all_ok", [400, 50]), ["napped 400", "napped 50"])
+    eq(ok("Suite/all_ok", []), [])
+    start = time.time()
+    status, got = call("Suite/all_ok", [20_000, -50])
+    eq((status, got["message"]), (500, "no nap of -50"))
+    assert time.time() - start < 10, "waited for the other calls"
+
+
+def case_signals():
+    k = key()
+    with ThreadPoolExecutor(1) as pool:
+        listening = pool.submit(ok, "Suite/listen", k)
+        id = eventually(lambda: ok(f"Store/{k}/get"))
+        eq(call("Suite/signal", id)[0], 200)
+        eq(listening.result(20), ["one", "two", "that's all"])
+
+
+def case_error_metadata():
+    eq(ok("Suite/metadata"), ["409", "by=ann", "since=monday", "402", "reason=run"])
+
+
+def case_settings():
+    """What the annotations set reaches the server, which acts on it."""
+    _, tuned = http(ADMIN, "services/Tuned", method="GET")
+    times = ("inactivity_timeout", "abort_timeout", "journal_retention", "idempotency_retention")
+    eq([tuned[t] for t in times], ["2m", "1m 30s", "3d", "12h"])
+    eq(tuned["retry_policy"], {"initial_interval": "20ms", "exponentiation_factor": 1.5, "max_attempts": 3, "max_interval": "1s", "on_max_attempts": "Kill"})
+    hidden = next(h for h in tuned["handlers"] if h["name"] == "hidden")
+    eq((hidden["public"], hidden["enable_lazy_state"], hidden["inactivity_timeout"]), (False, True, "0s"))
+    eq(hidden["retry_policy"], {"max_attempts": 7, "on_max_attempts": "Pause"})
+    _, approval = http(ADMIN, "services/Approval", method="GET")
+    eq(approval["workflow_completion_retention"], "2h")
+
+    eq(call("Tuned/hopeless", timeout=10)[0], 500)
+    assert call("Tuned/hidden")[0] >= 400, "ingress_private was ignored"
+    eq(ok("Tuned/reveals"), "found")
+
+
+def case_scope():
+    if EXPERIMENTAL:
+        eq(ok("Suite/scoped", "tenant-1"), ["tenant-1", "gold"])
+    eq(ok("Suite/scope_is"), [None, None])
+
+
 def case_send():
     k = key()
     assert ok("Suite/send_later", k).startswith("inv_")
@@ -153,6 +218,11 @@ def case_send():
 def case_cancel_and_attach():
     eq(ok("Suite/cancels")[:3], "409")
     eq(ok("Suite/attaches"), "rested")
+    eq(ok("Suite/attach_workflow", key()), [None, "approved by bob", "approved by bob"])
+    eq(ok("Suite/attach_idempotent", key()), [None, "rested", "rested", "rested"])
+    status, got = call("Suite/attach_nothing")
+    eq(status, 500)
+    assert "idempotency key" in got["message"], got
 
 
 def case_awakeable():
@@ -266,9 +336,10 @@ def start_server(dir):
     config = dir / "restate.toml"
     pem = dir / "identity.pem"
     subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", pem], check=True)
+    experimental = "experimental-enable-protocol-v7 = true\nexperimental-enable-vqueues = true\n" if EXPERIMENTAL else ""
     config.write_text(
         f'node-name = "e2e"\nlisten-mode = "tcp"\nbind-address = "127.0.0.1:{NODE}"\nadvertised-address = "http://127.0.0.1:{NODE}"\n'
-        f'request-identity-private-key-pem-file = "{pem}"\n'
+        f'request-identity-private-key-pem-file = "{pem}"\n{experimental}'
         f'[ingress]\nbind-address = "127.0.0.1:{INGRESS}"\n[admin]\nbind-address = "127.0.0.1:{ADMIN}"\n'
         # Suspend quickly, so sleeps and waits exercise replay.
         f'[worker.invoker]\ninactivity-timeout = "300ms"\n'
@@ -283,7 +354,8 @@ def start_server(dir):
 def main():
     global sdk, TMP
     cases = {n[5:]: f for n, f in globals().items() if n.startswith("case_")}
-    cases = {n: f for n, f in cases.items() if not sys.argv[1:] or n in sys.argv[1:]}
+    assert set(ONLY) <= set(cases), f"no such case: {set(ONLY) - set(cases)}"
+    cases = {n: f for n, f in cases.items() if not ONLY or n in ONLY}
     failed = []
 
     def run(name, f):
@@ -308,7 +380,7 @@ def main():
                 list(pool.map(lambda c: run(*c), [c for c in cases.items() if c[0] != "concurrency"]))
             if "concurrency" in cases:
                 run("concurrency", cases["concurrency"])
-            if not sys.argv[1:]:
+            if not ONLY:
                 run("restart after SIGTERM", lambda: restart_case(signal.SIGTERM))
                 run("restart after SIGKILL", lambda: restart_case(signal.SIGKILL))
         finally:

@@ -10,7 +10,7 @@ pub struct Options {
     /// Restate's public keys (`publickeyv1_...`). When any are given, unsigned requests get a 401.
     pub identity_keys: Vec<str> = [],
     /// Attempts one connection runs at once; Restate queues the rest. Each one can hold a thread, and
-    /// Blood's pool stops at about 256.
+    /// Blood's pool stops at about 256, or 16 per CPU if that is more.
     pub max_concurrent: u32 = 200,
 }
 
@@ -26,6 +26,7 @@ pub fn Options.with_identity_key(move o: Options, key: str) -> Options {
 priv struct Endpoint {
     services: Vec<ServiceDef>,
     manifest: str,
+    oldest_manifest_version: u32,
     keys: Vec<u8>,
     max_concurrent: u32,
 }
@@ -149,7 +150,9 @@ priv fn route(e: Endpoint, move headers: Vec<Header>) -> Route needs { Runtime }
     if parts[n - 1] == "health" { return refuse(200u16, "ok") }
     if parts[n - 1] == "discover" {
         return match manifest_version(header_value(headers, "accept")) {
-            .Some(content_type) => .Answer { status: 200u16, content_type, body: e.manifest.clone() },
+            // An older server would drop the settings it doesn't know, or refuse the manifest without saying why.
+            .Some(v) if v < e.oldest_manifest_version => refuse(415u16, "a service here uses @restate.options or @restate.retry, which this Restate server is too old for"),
+            .Some(v) => .Answer { status: 200u16, content_type: manifest_type(v), body: e.manifest.clone() },
             .None => refuse(415u16, "unsupported discovery protocol version"),
         }
     }
@@ -367,6 +370,7 @@ pub fn serve(options: Options)
     for k in options.identity_keys { put_str(mut keys, k) }
     let e = Endpoint {
         manifest: manifest(services, Runtime.min_protocol_version(), Runtime.max_protocol_version()),
+        oldest_manifest_version: oldest_manifest_version(services),
         services,
         keys: std.bytes.Bytes.into_vec(move keys),
         max_concurrent: options.max_concurrent,

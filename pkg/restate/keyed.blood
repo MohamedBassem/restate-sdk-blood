@@ -78,10 +78,7 @@ pub fn SharedWorkflowContext.reject_promise(mut ctx: SharedWorkflowContext, name
 priv fn Context.get<T: std.Json>(mut ctx: Context, key: str) -> Option<T> needs { Runtime } fails { Error } {
     let handle: u32 = 0
     ok(Runtime.state_get(ctx.vm.raw, key, mut handle))?
-    match outcome(ctx, handle)? {
-        .Success { bytes } => .Some(decode<T>(bytes)?),
-        _ => .None,
-    }
+    decode_present<T>(outcome(ctx, handle)?)?
 }
 
 priv fn Context.set<T: std.Json>(mut ctx: Context, key: str, value: T) needs { Runtime } fails { Error } {
@@ -114,10 +111,7 @@ priv fn Context.promise<T>(mut ctx: Context, name: str) -> Future<T> needs { Run
 priv fn Context.peek_promise<T: std.Json>(mut ctx: Context, name: str) -> Option<T> needs { Runtime } fails { Error } {
     let handle: u32 = 0
     ok(Runtime.promise_peek(ctx.vm.raw, name, mut handle))?
-    match outcome(ctx, handle)? {
-        .Success { bytes } => .Some(decode<T>(bytes)?),
-        _ => .None,
-    }
+    decode_present<T>(outcome(ctx, handle)?)?
 }
 
 priv fn Context.complete_promise(mut ctx: Context, name: str, failure_code: u32, payload: [u8]) needs { Runtime } fails { Error } {
@@ -131,5 +125,5 @@ priv fn Context.resolve_promise<T: std.Json>(mut ctx: Context, name: str, value:
 }
 
 priv fn Context.reject_promise(mut ctx: Context, name: str, reason: str) needs { Runtime } fails { Error } {
-    ctx.complete_promise(name, 500, reason)?
+    ctx.complete_promise(name, 500, failure_payload(reason, []))?
 }

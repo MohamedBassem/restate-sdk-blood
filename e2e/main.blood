@@ -35,6 +35,36 @@ pub shareable service Suite {
     fn rejected(mut ctx: restate.Context) -> str fails { restate.Error };
     fn headers(mut ctx: restate.Context) -> str fails { restate.Error };
     fn resolve(mut ctx: restate.Context, id: str) fails { restate.Error };
+    /// Asks for a delay that its policy wouldn't pick, and gives up after `max` attempts.
+    fn delayed_run(mut ctx: restate.Context, max: u32) -> u64 fails { restate.Error };
+    /// Looks at an invocation id, a timer and a call more than once.
+    fn looks_twice(mut ctx: restate.Context, key: str) -> Vec<bool> fails { restate.Error };
+    /// The index [[restate.Context.wait_any_ok]] picks among naps of `ms`, where a negative one fails instead.
+    fn any_ok(mut ctx: restate.Context, ms: Vec<i64>) -> Option<u64> fails { restate.Error };
+    fn all_ok(mut ctx: restate.Context, ms: Vec<i64>) -> Vec<str> fails { restate.Error };
+    fn nap_or_fail(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
+    fn attach_workflow(mut ctx: restate.Context, key: str) -> Vec<Option<str>> fails { restate.Error };
+    fn attach_idempotent(mut ctx: restate.Context, key: str) -> Vec<Option<str>> fails { restate.Error };
+    fn attach_nothing(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn listen(mut ctx: restate.Context, key: str) -> Vec<str> fails { restate.Error };
+    fn signal(mut ctx: restate.Context, id: str) fails { restate.Error };
+    fn declines(mut ctx: restate.Context) fails { restate.Error };
+    /// What a caller sees of the metadata on a failed call, and on a failed run.
+    fn metadata(mut ctx: restate.Context) -> Vec<str> fails { restate.Error };
+    fn scoped(mut ctx: restate.Context, scope: str) -> Vec<Option<str>> fails { restate.Error };
+    fn scope_is(mut ctx: restate.Context) -> Vec<Option<str>> fails { restate.Error };
+}
+
+/// Its settings show up in the admin API.
+@derive(restate.Service)
+@restate.options(inactivity_timeout: "2m", abort_timeout: "90s", journal_retention: "3d", idempotency_retention: "12h")
+@restate.retry(initial_interval: "20ms", factor: "1.5", max_interval: "1s", max_attempts: 3, on_max_attempts: "kill")
+pub shareable service Tuned {
+    fn hopeless(mut ctx: restate.Context) fails { restate.Error };
+    @restate.options(ingress_private: true, lazy_state: true, inactivity_timeout: "0s")
+    @restate.retry(max_attempts: 7, on_max_attempts: "pause")
+    fn hidden(mut ctx: restate.Context) -> str fails { restate.Error };
+    fn reveals(mut ctx: restate.Context) -> str fails { restate.Error };
 }
 
 @derive(restate.Object)
@@ -50,6 +80,7 @@ pub shareable service Store {
 
 @derive(restate.Workflow)
 pub shareable service Approval {
+    @restate.options(workflow_retention: "2h")
     fn run(mut ctx: restate.WorkflowContext) -> str fails { restate.Error };
     fn approve(mut ctx: restate.SharedWorkflowContext, by: str) fails { restate.Error };
     fn refuse(mut ctx: restate.SharedWorkflowContext, why: str) fails { restate.Error };
@@ -85,6 +116,36 @@ fn declined(mut ctx: restate.Context) -> str needs { restate.Runtime } fails { r
     ctx.run_result<str>("declined") {
         Result<str, restate.Error>.Err(restate.Error.Terminal { code: 402u16, message: "card declined" })
     }?
+}
+
+fn nap_or_fail(mut ctx: restate.Context, ms: i64) -> str needs { restate.Runtime } fails { restate.Error } {
+    if ms < 0 {
+        ctx.sleep(std.time.millis(-ms))?
+        fail restate.Error.terminal("no nap of ${ms}")
+    }
+    ctx.sleep(std.time.millis(ms))?
+    "napped ${ms}"
+}
+fn declined_run(mut ctx: restate.Context, mut out: Vec<str>) needs { restate.Runtime } fails { restate.Error } {
+    note(try ctx.run_result<str>("declined") {
+        Result<str, restate.Error>.Err(restate.Error.Terminal { code: 402u16, message: "card declined", metadata: [("reason", "run")] })
+    }, mut out)?
+}
+fn note(move got: Result<str, restate.Error>, mut out: Vec<str>) fails { restate.Error } {
+    match move got {
+        .Err(restate.Error.Terminal { code, metadata, .. }) => {
+            out.push("${code}")
+            for (name, value) in metadata { out.push("${name}=${value}") }
+        },
+        .Err(e) => fail e,
+        .Ok(v) => out.push(v),
+    }
+}
+
+layer Tuned.Live: Tuned needs { restate.Runtime } {
+    fn hopeless(mut _ctx: restate.Context) fails { restate.Error } { fail restate.Error.retryable("never") }
+    fn hidden(mut _ctx: restate.Context) -> str fails { restate.Error } { "found" }
+    fn reveals(mut ctx: restate.Context) -> str fails { restate.Error } { Tuned.Client.hidden(mut ctx)? }
 }
 
 layer Suite.Live: Suite needs { restate.Runtime, Tally } {
@@ -208,6 +269,106 @@ layer Suite.Live: Suite needs { restate.Runtime, Tally } {
         ctx.header("x-test") ?? "none"
     }
     fn resolve(mut ctx: restate.Context, id: str) fails { restate.Error } { ctx.resolve_awakeable(id, "from a handler")? }
+    fn delayed_run(mut ctx: restate.Context, max: u32) -> u64 fails { restate.Error } {
+        let id = ctx.invocation_id()
+        let policy = restate.RetryPolicy { initial_interval_ms: 10, max_attempts: .Some(max) }
+        ctx.run_result_with<u64>("delayed", policy) {
+            let attempt = Tally.next(id)
+            if attempt < 3 { Result<u64, restate.Error>.Err(restate.Error.Retryable { message: "later", after_ms: .Some(600) }) } else { .Ok(attempt) }
+        }?
+    }
+    fn looks_twice(mut ctx: restate.Context, key: str) -> Vec<bool> fails { restate.Error } {
+        let c = Store.Start.add(mut ctx, key, 4)?
+        let first = ctx.id_of(c.invocation())?
+        let same_id = first == ctx.id_of(c.invocation())?
+        let t = ctx.timer(std.time.millis(20))?
+        ctx.wait_timer(t)?
+        ctx.wait_timer(t)?
+        let done = c.response.handle()
+        let response = c.response
+        let four = ctx.wait<i64>(move response)?
+        ctx.wait_all([done, t.handle()])?
+        ctx.wait_all_ok([done, t.handle()])?
+        [same_id, four == 4, ctx.wait_any([done])? == 0, ctx.wait_any_ok([done, t.handle()])? == .Some(0u64)]
+    }
+    fn any_ok(mut ctx: restate.Context, ms: Vec<i64>) -> Option<u64> fails { restate.Error } {
+        let handles: Vec<restate.Handle> = []
+        for m in ms { handles.push(Suite.Start.nap_or_fail(mut ctx, m)?.response.handle()) }
+        let first = ctx.wait_any_ok(handles)?
+        // Asking again, once everything is in, must give the same answer to the same question.
+        if first is .None { ctx.wait_all(handles)?; return ctx.wait_any_ok(handles)? }
+        first
+    }
+    fn all_ok(mut ctx: restate.Context, ms: Vec<i64>) -> Vec<str> fails { restate.Error } {
+        let calls: Vec<restate.Call<str>> = []
+        for m in ms { calls.push(Suite.Start.nap_or_fail(mut ctx, m)?) }
+        let handles: Vec<restate.Handle> = [c.response.handle() for c in calls]
+        ctx.wait_all_ok(handles)?
+        let out: Vec<str> = []
+        for c in move calls {
+            let response = c.response
+            out.push(ctx.wait<str>(move response)?)
+        }
+        out
+    }
+    fn nap_or_fail(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } { e2e.nap_or_fail(mut ctx, ms)? }
+    fn attach_workflow(mut ctx: restate.Context, key: str) -> Vec<Option<str>> fails { restate.Error } {
+        let _ = Approval.Send.run(mut ctx, key)?
+        let run = Approval.Target.run(key)
+        let early = ctx.peek_output_target<str>(run)?
+        Approval.Client.approve(mut ctx, key, "bob")?
+        let result = ctx.attach_target<str>(run)?
+        let got = ctx.wait(move result)?
+        [early, .Some(got), ctx.peek_output_target<str>(restate.Target.workflow("Approval", key))?]
+    }
+    fn attach_idempotent(mut ctx: restate.Context, key: str) -> Vec<Option<str>> fails { restate.Error } {
+        let target = Suite.Target.nap().with_idempotency_key(key)
+        let id = ctx.id_of(ctx.send<i64>(target, 700)?)?
+        let early = ctx.peek_output<str>(id)?
+        let result = ctx.attach_target<str>(target)?
+        let got = ctx.wait(move result)?
+        [early, .Some(got), ctx.peek_output<str>(id)?, ctx.peek_output_target<str>(target)?]
+    }
+    fn attach_nothing(mut ctx: restate.Context) -> str fails { restate.Error } {
+        let result = ctx.attach_target<str>(Approval.Target.approve("k"))?
+        ctx.wait(move result)?
+    }
+    fn listen(mut ctx: restate.Context, key: str) -> Vec<str> fails { restate.Error } {
+        Store.Client.put(mut ctx, key, ctx.invocation_id())?
+        let first = ctx.signal<str>("news")?
+        let second = ctx.signal<str>("news")?
+        let end = ctx.signal<str>("end")?
+        let a = ctx.wait(move first)?
+        let b = ctx.wait(move second)?
+        let ended = try ctx.wait(move end)
+        let c = match ended {
+            .Ok(v) => v,
+            .Err(restate.Error.Terminal { message, .. }) => message.clone(),
+            .Err(e) => fail e,
+        }
+        [a, b, c]
+    }
+    fn signal(mut ctx: restate.Context, id: str) fails { restate.Error } {
+        ctx.resolve_signal(id, "news", "one")?
+        ctx.resolve_signal(id, "news", "two")?
+        ctx.reject_signal(id, "end", "that's all")?
+    }
+    fn declines(mut _ctx: restate.Context) fails { restate.Error } {
+        fail restate.Error.Terminal { code: 409u16, message: "taken", metadata: [("by", "ann"), ("since", "monday")] }
+    }
+    fn metadata(mut ctx: restate.Context) -> Vec<str> fails { restate.Error } {
+        let got = try { Suite.Client.declines(mut ctx)?; "fine" }
+        let out: Vec<str> = []
+        note(move got, mut out)?
+        declined_run(mut ctx, mut out)?
+        out
+    }
+    fn scoped(mut ctx: restate.Context, scope: str) -> Vec<Option<str>> fails { restate.Error } {
+        let target = Suite.Target.scope_is().with_scope(scope).with_limit_key("gold")
+        let response = ctx.start_call_raw<Vec<Option<str>>>(target, [])?.response
+        ctx.wait(move response)?
+    }
+    fn scope_is(mut ctx: restate.Context) -> Vec<Option<str>> fails { restate.Error } { [ctx.scope(), ctx.limit_key()] }
 }
 
 layer Store.Live: Store needs { restate.Runtime } {
@@ -253,7 +414,7 @@ fn main() fails { std.sys.IoError } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
         Tally.Live(move tallies),
-        Suite.Live, Suite.Bind, Store.Live, Store.Bind, Approval.Live, Approval.Bind,
+        Suite.Live, Suite.Bind, Tuned.Live, Tuned.Bind, Store.Live, Store.Bind, Approval.Live, Approval.Bind,
     } {
         restate.serve(options())?
     }

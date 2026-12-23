@@ -6,8 +6,9 @@ namespace restate
 /// this attempt, and Restate starts another one that replays the journal up to the same point.
 @derive(Eq, Show)
 pub enum Error {
-    /// A final outcome. Returned from a handler it fails the invocation, without a retry.
-    Terminal { code: u16, message: str },
+    /// A final outcome. Returned from a handler it fails the invocation, without a retry. The caller
+    /// gets all three; `metadata` holds names and values of your choice.
+    Terminal { code: u16, message: str, metadata: Vec<(str, str)> = [] },
     /// A transient failure: Restate retries, after `after_ms` when given, else by its own policy.
     Retryable { message: str, after_ms: Option<u64> },
     /// The attempt is over: suspended, disconnected, or closed by the state machine. Only the SDK

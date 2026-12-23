@@ -28,6 +28,22 @@ priv fn put_headers(mut out: std.bytes.Bytes, headers: [Header]) {
     }
 }
 
+priv fn put_pairs(mut out: std.bytes.Bytes, pairs: [(str, str)]) {
+    out.push_u32_le(pairs.len().to_u32())
+    for (name, value) in pairs {
+        put_str(mut out, name)
+        put_str(mut out, value)
+    }
+}
+
+/// A terminal failure, as `failure` in `core/src/lib.rs` reads it.
+priv fn failure_payload(message: str, metadata: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_str(mut out, message)
+    put_pairs(mut out, metadata)
+    out
+}
+
 // The shim writes these bytes, so running out of them is an SDK bug and traps.
 priv fn need<T: Copy>(move got: Option<T>, move zero: T) -> T requires got.is_some() { got.unwrap_or(zero) }
 
@@ -59,6 +75,17 @@ priv fn read_headers(mut r: std.bytes.Reader) -> Vec<Header> {
         let name = read_str(mut r)
         let value = read_str(mut r)
         out.push(Header { name, value })
+    }
+    out
+}
+
+priv fn read_pairs(mut r: std.bytes.Reader) -> Vec<(str, str)> {
+    let n = read_u32(mut r)
+    let out: Vec<(str, str)> = []
+    for _ in 0..n {
+        let name = read_str(mut r)
+        let value = read_str(mut r)
+        out.push((name, value))
     }
     out
 }

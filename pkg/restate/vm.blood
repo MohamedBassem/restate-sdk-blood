@@ -18,7 +18,7 @@ enum Step { Completed, NeedInput, ExecuteRun { handle: u32 }, Cancelled }
 enum Outcome {
     Void,
     Success { bytes: Vec<u8> },
-    Failure { code: u16, message: str },
+    Failure { code: u16, message: str, metadata: Vec<(str, str)> },
     StateKeys { keys: Vec<str> },
     InvocationId { id: str },
 }
@@ -29,6 +29,8 @@ struct Input {
     seed: u64,
     headers: Vec<Header>,
     idempotency_key: Option<str>,
+    scope: Option<str>,
+    limit_key: Option<str>,
     body: Vec<u8>,
 }
 
@@ -95,7 +97,9 @@ fn Vm.input(vm: Vm) -> Input needs { Runtime } fails { Error } {
     let seed = read_u64(mut r)
     let headers = read_headers(mut r)
     let idempotency_key = read_opt_str(mut r)
-    Input { id, key, seed, headers, idempotency_key, body: read_rest(mut r) }
+    let scope = read_opt_str(mut r)
+    let limit_key = read_opt_str(mut r)
+    Input { id, key, seed, headers, idempotency_key, scope, limit_key, body: read_rest(mut r) }
 }
 
 fn Vm.step(vm: Vm, combinator: Combinator, handles: [u32]) -> Step needs { Runtime } fails { Error } {
@@ -110,7 +114,14 @@ fn Vm.step(vm: Vm, combinator: Combinator, handles: [u32]) -> Step needs { Runti
     }
 }
 
-/// Takes a completed notification; `.None` while it is pending or when it was already taken.
+fn Vm.is_completed(vm: Vm, handle: u32) -> bool needs { Runtime } fails { Error } {
+    let done: u32 = 0
+    ok(Runtime.is_completed(vm.raw, handle, mut done))?
+    done != 0
+}
+
+/// Takes a completed notification; `.None` while it is pending. The state machine forgets the handle,
+/// and reports it as pending from then on.
 fn Vm.take(vm: Vm, handle: u32) -> Option<Outcome> needs { Runtime } fails { Error } {
     ok(Runtime.take_notification(vm.raw, handle))?
     let bytes = vm.scratch()
@@ -121,7 +132,8 @@ fn Vm.take(vm: Vm, handle: u32) -> Option<Outcome> needs { Runtime } fails { Err
         2 => .Some(Outcome.Success { bytes: read_rest(mut r) }),
         3 => {
             let code = read_u16(mut r)
-            .Some(Outcome.Failure { code, message: read_str(mut r) })
+            let message = read_str(mut r)
+            .Some(Outcome.Failure { code, message, metadata: read_pairs(mut r) })
         },
         4 => .Some(Outcome.StateKeys { keys: read_strs(mut r) }),
         _ => .Some(Outcome.InvocationId { id: std.text.from_utf8_lossy(read_rest(mut r)) }),

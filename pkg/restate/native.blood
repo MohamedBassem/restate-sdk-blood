@@ -39,7 +39,10 @@ pub shareable extern service Core {
     priv fn promise_peek(vm: u64, key: [u8], mut handle: u32) -> i32 = "rsb_vm_promise_peek";
     priv fn promise_complete(vm: u64, key: [u8], failure_code: u32, payload: [u8], mut handle: u32) -> i32 = "rsb_vm_promise_complete";
     priv fn cancel_invocation(vm: u64, id: [u8]) -> i32 = "rsb_vm_cancel_invocation";
-    priv fn attach_invocation(vm: u64, id: [u8], mut handle: u32) -> i32 = "rsb_vm_attach_invocation";
+    priv fn attach_invocation(vm: u64, target: [u8], mut handle: u32) -> i32 = "rsb_vm_attach_invocation";
+    priv fn invocation_output(vm: u64, target: [u8], mut handle: u32) -> i32 = "rsb_vm_invocation_output";
+    priv fn signal(vm: u64, name: [u8], mut handle: u32) -> i32 = "rsb_vm_signal";
+    priv fn complete_signal(vm: u64, id: [u8], name: [u8], failure_code: u32, payload: [u8]) -> i32 = "rsb_vm_complete_signal";
     priv fn run(vm: u64, name: [u8], mut handle: u32) -> i32 = "rsb_vm_run";
     priv fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32 = "rsb_vm_propose_run";
     priv fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32 = "rsb_vm_write_output";
@@ -85,7 +88,10 @@ pub shareable service Runtime {
     priv fn promise_peek(vm: u64, key: [u8], mut handle: u32) -> i32;
     priv fn promise_complete(vm: u64, key: [u8], failure_code: u32, payload: [u8], mut handle: u32) -> i32;
     priv fn cancel_invocation(vm: u64, id: [u8]) -> i32;
-    priv fn attach_invocation(vm: u64, id: [u8], mut handle: u32) -> i32;
+    priv fn attach_invocation(vm: u64, target: [u8], mut handle: u32) -> i32;
+    priv fn invocation_output(vm: u64, target: [u8], mut handle: u32) -> i32;
+    priv fn signal(vm: u64, name: [u8], mut handle: u32) -> i32;
+    priv fn complete_signal(vm: u64, id: [u8], name: [u8], failure_code: u32, payload: [u8]) -> i32;
     priv fn run(vm: u64, name: [u8], mut handle: u32) -> i32;
     priv fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32;
     priv fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32;
@@ -127,7 +133,10 @@ pub layer restate.Runtime.Native: Runtime needs { Core, std.sys.Clock } {
     fn promise_peek(vm: u64, key: [u8], mut handle: u32) -> i32 { Core.promise_peek(vm, key, mut handle) }
     fn promise_complete(vm: u64, key: [u8], failure_code: u32, payload: [u8], mut handle: u32) -> i32 { Core.promise_complete(vm, key, failure_code, payload, mut handle) }
     fn cancel_invocation(vm: u64, id: [u8]) -> i32 { Core.cancel_invocation(vm, id) }
-    fn attach_invocation(vm: u64, id: [u8], mut handle: u32) -> i32 { Core.attach_invocation(vm, id, mut handle) }
+    fn attach_invocation(vm: u64, target: [u8], mut handle: u32) -> i32 { Core.attach_invocation(vm, target, mut handle) }
+    fn invocation_output(vm: u64, target: [u8], mut handle: u32) -> i32 { Core.invocation_output(vm, target, mut handle) }
+    fn signal(vm: u64, name: [u8], mut handle: u32) -> i32 { Core.signal(vm, name, mut handle) }
+    fn complete_signal(vm: u64, id: [u8], name: [u8], failure_code: u32, payload: [u8]) -> i32 { Core.complete_signal(vm, id, name, failure_code, payload) }
     fn run(vm: u64, name: [u8], mut handle: u32) -> i32 { Core.run(vm, name, mut handle) }
     fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32 { Core.propose_run(vm, handle, kind, code, payload, attempt_ms, policy) }
     fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32 { Core.write_output(vm, failure_code, payload) }

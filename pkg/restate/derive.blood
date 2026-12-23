@@ -24,14 +24,34 @@ namespace restate
 /// Overrides the name Restate knows a service or handler by: `@restate.name(is: "greetUser")`.
 pub trait name {}
 
+/// Settings for a handler, or for a service and every handler that doesn't say otherwise:
+/// `@restate.options(inactivity_timeout: "10m", ingress_private: true)`.
+///
+/// - `inactivity_timeout`: how long an attempt may go without progress before Restate suspends it.
+/// - `abort_timeout`: how much longer it may then take to stop.
+/// - `journal_retention`, `idempotency_retention`: how long to keep these after an invocation.
+/// - `workflow_retention`: how long to keep a finished workflow. Only for its `run`.
+/// - `ingress_private: true`: only other handlers may call it.
+/// - `lazy_state: true`: fetch state when it is read, instead of sending it along with each call.
+///
+/// Times are a number and `ms`, `s`, `m`, `h` or `d`.
+pub trait options {}
+
+/// How Restate retries an invocation that fails `.Retryable`, for a handler or a service:
+/// `@restate.retry(initial_interval: "100ms", factor: 2, max_interval: "1m", max_attempts: 10, on_max_attempts: "kill")`.
+///
+/// `on_max_attempts` is `"pause"`, until someone resumes the invocation, or `"kill"`. A fractional
+/// `factor` goes in quotes.
+pub trait retry {}
+
 /// Derives a stateless service, whose handlers take a [[Context]].
 @deriver(
     derive_service,
     outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
-        name, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
-        restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
-        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
+        name, options, retry, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        restate.derived.service, restate.derived.handler, restate.derived.setting, restate.derived.matches, restate.derived.input,
+        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target, restate.derived.run_target,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
     ],
 )
@@ -43,9 +63,9 @@ pub trait Service {}
     derive_object,
     outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
-        name, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
-        restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
-        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
+        name, options, retry, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        restate.derived.service, restate.derived.handler, restate.derived.setting, restate.derived.matches, restate.derived.input,
+        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target, restate.derived.run_target,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
     ],
 )
@@ -57,9 +77,9 @@ pub trait Object {}
     derive_workflow,
     outputs: ["layer {T}.Bind", "fn {T}.Client.{op}", "fn {T}.Start.{op}", "fn {T}.Send.{op}", "fn {T}.Target.{op}"],
     uses: [
-        name, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
-        restate.derived.service, restate.derived.handler, restate.derived.matches, restate.derived.input,
-        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target,
+        name, options, retry, Context, ObjectContext, SharedObjectContext, WorkflowContext, SharedWorkflowContext, Error, Runtime, Dispatch, Target, Call, Invocation, Context.start_call_raw,
+        restate.derived.service, restate.derived.handler, restate.derived.setting, restate.derived.matches, restate.derived.input,
+        restate.derived.output, restate.derived.empty, restate.derived.service_target, restate.derived.object_target, restate.derived.run_target,
         restate.derived.call, restate.derived.call_unit, restate.derived.send,
     ],
 )
@@ -89,7 +109,11 @@ priv struct Op {
     returns: std.meta.Ty,
     returns_output: bool,
     fallible: bool,
+    settings: Vec<Setting>,
 }
+
+/// A key of `@restate.options` or `@restate.retry`, and its value in milliseconds or as [[setting_value]] codes it.
+priv struct Setting { key: str, value: u64 }
 
 priv struct Plan {
     short_name: str,
@@ -97,6 +121,7 @@ priv struct Plan {
     doc: str,
     kind: ServiceKind,
     ops: Vec<Op>,
+    settings: Vec<Setting>,
 }
 
 priv fn refused(field: str, move reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason } }
@@ -134,6 +159,72 @@ priv fn renamed(owner: str, attrs: [std.meta.Attr], marker: std.meta.Def) -> Opt
         fail refused(owner, "write the name as `@restate.name(is: \"...\")`")
     }
     .None
+}
+
+/// `"90s"` in milliseconds.
+fn duration_ms(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' { n += 1 }
+    let scale: u64 = match text[n..] { "ms" => 1, "s" => 1_000, "m" => 60_000, "h" => 3_600_000, "d" => 86_400_000, _ => return .None }
+    // Eleven digits of days still fit.
+    if n == 0 || n > 11 { return .None }
+    let count: u64 = 0
+    for i in 0..n { count = count * 10 + (bytes[i] - '0').to_u64() }
+    .Some(count * scale)
+}
+
+priv fn setting_value(owner: str, key: str, value: std.meta.AttrValue) -> u64 fails { std.meta.Refused } {
+    match key {
+        "ingress_private" | "lazy_state" => match value {
+            .Bool { value: on } => if on { 1 } else { 0 },
+            _ => fail refused(owner, "`${key}` is `true` or `false`"),
+        },
+        "max_attempts" => match value {
+            .Int { value: n } if n > 0 => n.to_u64(),
+            _ => fail refused(owner, "`max_attempts` is a number above 0"),
+        },
+        "factor" => {
+            let factor = match value {
+                .Int { value: n } => n.to_f64(),
+                .Str { value: text } => std.num.parse_f64(text) ?? 0.0,
+                _ => 0.0,
+            }
+            if !(factor >= 1.0 && factor <= 1000.0) { fail refused(owner, "`factor` is a number from 1 to 1000, in quotes when it has a fraction: `\"1.5\"`") }
+            factor.to_bits()
+        },
+        "on_max_attempts" => match value {
+            .Str { value: text } if text == "pause" => 0,
+            .Str { value: text } if text == "kill" => 1,
+            _ => fail refused(owner, "`on_max_attempts` is `\"pause\"` or `\"kill\"`"),
+        },
+        _ => {
+            if value is std.meta.AttrValue.Str { value: text } && duration_ms(text) is .Some(ms) { return ms }
+            fail refused(owner, "`${key}` is a time like `\"500ms\"`, `\"30s\"`, `\"5m\"`, `\"2h\"` or `\"7d\"`")
+        },
+    }
+}
+
+/// What the annotations on a handler of kind `kind`, or on a service, set.
+priv fn settings(s: std.meta.Schema, owner: str, attrs: [std.meta.Attr], kind: Option<HandlerKind>) -> Vec<Setting> fails { std.meta.Refused } {
+    let options = std.meta.declared_use(s, "restate.options")?
+    let retry = std.meta.declared_use(s, "restate.retry")?
+    let out: Vec<Setting> = []
+    for a in attrs {
+        let known: Vec<str> = if a.by.id == options.id {
+            ["inactivity_timeout", "abort_timeout", "journal_retention", "idempotency_retention", "workflow_retention", "ingress_private", "lazy_state"]
+        } else if a.by.id == retry.id {
+            ["initial_interval", "factor", "max_interval", "max_attempts", "on_max_attempts"]
+        } else { continue }
+        for arg in a.args {
+            let key = arg.key
+            if !known.any({ k => k == key }) { fail refused(owner, "there is no setting `${key}` here, only ${std.text.join(known, ", ")}") }
+            if key == "workflow_retention" && kind != .Some(HandlerKind.Run) { fail refused(owner, "`workflow_retention` belongs on a workflow's `run`") }
+            if key == "idempotency_retention" && kind == .Some(HandlerKind.Run) { fail refused(owner, "`run` has a `workflow_retention` instead of an `idempotency_retention`") }
+            out.push(Setting { key: key.clone(), value: setting_value(owner, key, arg.value)? })
+        }
+    }
+    out
 }
 
 /// The context a handler of each kind takes, and the [[Dispatch]] op that runs it.
@@ -202,6 +293,7 @@ priv fn plan_op(s: std.meta.Schema, kind: ServiceKind, op: std.meta.OpSig) -> Op
         returns: op.sig.return_type,
         returns_output: !(node(s, op.sig.return_type) is std.meta.TyNode.Unit),
         fallible: op.sig.fails.len() > 0,
+        settings: settings(s, op.sig.name, op.attrs, .Some(handler_kind))?,
     }
 }
 
@@ -227,6 +319,7 @@ priv fn plan(s: std.meta.Schema, kind: ServiceKind) -> Plan fails { std.meta.Ref
         doc: doc.clone(),
         kind,
         ops: planned,
+        settings: settings(s, "", attrs, .None)?,
     }
 }
 
@@ -238,6 +331,10 @@ priv fn lit(mut b: std.meta.Builder, move value: str) -> std.meta.CallArg {
 
 priv fn flag(mut b: std.meta.Builder, value: bool) -> std.meta.CallArg {
     std.meta.read_arg(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } }))
+}
+
+priv fn number(mut b: std.meta.Builder, value: u64) -> std.meta.CallArg {
+    std.meta.read_arg(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value } }))
 }
 
 priv fn code(mut b: std.meta.Builder, value: u8) -> std.meta.CallArg {
@@ -270,6 +367,15 @@ priv fn named(mut b: std.meta.Builder, def: std.meta.Def, move args: Vec<std.met
 priv fn kind_code(k: ServiceKind) -> u8 { match k { .Service => 0, .Object => 1, .Workflow => 2 } }
 priv fn handler_code(k: HandlerKind) -> u8 { match k { .Unkeyed => 0, .Exclusive => 1, .SharedObject => 2, .Run => 3, .SharedWorkflow => 4 } }
 
+/// Calls that apply `settings` to what was described last.
+priv fn push_settings(s: std.meta.Schema, mut b: std.meta.Builder, mut stmts: Vec<std.meta.Expr>, settings: [Setting]) fails { std.meta.Refused } {
+    let setting = std.meta.declared_use(s, "restate.derived.setting")?
+    for one in settings {
+        let args: Vec<std.meta.CallArg> = [mut_local(mut b, "out"), lit(mut b, one.key.clone()), number(mut b, one.value)]
+        stmts.push(call(mut b, setting, [], move args))
+    }
+}
+
 /// `layer {T}.Bind: Dispatch needs { T, Dispatch }`, which asks the layer below about anything else.
 priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.meta.Item fails { std.meta.Refused } {
     let dispatch = std.meta.declared_use(s, "restate.Dispatch")?
@@ -279,6 +385,7 @@ priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.
     let service = std.meta.declared_use(s, "restate.derived.service")?
     let args: Vec<std.meta.CallArg> = [mut_local(mut b, "out"), lit(mut b, p.name.clone()), code(mut b, kind_code(p.kind)), lit(mut b, p.doc.clone())]
     stmts.push(call(mut b, service, [], move args))
+    push_settings(s, mut b, mut stmts, p.settings)?
     let handler = std.meta.declared_use(s, "restate.derived.handler")?
     for op in p.ops {
         let args: Vec<std.meta.CallArg> = [
@@ -286,6 +393,7 @@ priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.
             flag(mut b, op.input is .Some(_)), flag(mut b, op.returns_output),
         ]
         stmts.push(call(mut b, handler, [], move args))
+        push_settings(s, mut b, mut stmts, op.settings)?
     }
     let unit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit })
     let describe = block(mut b, move stmts, unit)
@@ -357,7 +465,8 @@ priv fn caller(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, op: Op, way
     } else {
         let key = std.meta.read_arg(std.meta.param(mut b, params.len().to_u32()))
         params.push(std.meta.ParamSig { name: "key", ty: str_ty, convention: .Read, attrs: [], refined: .None })
-        call(mut b, std.meta.declared_use(s, "restate.derived.object_target")?, [], [service, key, handler])
+        let target = if op.kind == .Run { "restate.derived.run_target" } else { "restate.derived.object_target" }
+        call(mut b, std.meta.declared_use(s, target)?, [], [service, key, handler])
     }
     let target_ty = named(mut b, std.meta.declared_use(s, "restate.Target")?, [])
     let way_name = match way { .Client => "Client", .Start => "Start", .Send => "Send", .Target => "Target" }

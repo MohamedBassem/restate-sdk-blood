@@ -2,11 +2,14 @@ namespace restate
 
 @derive(Object)
 @restate.name(is: "store.Cart")
+@restate.options(journal_retention: "2d")
 pub shareable service Cart {
     /// Adds an item.
     fn add(mut ctx: ObjectContext, item: str) -> u64 fails { Error };
     @restate.name(is: "itemCount")
     fn count(mut ctx: SharedObjectContext) -> u64 fails { Error };
+    @restate.options(ingress_private: true, abort_timeout: "1500ms")
+    @restate.retry(factor: "1.5", max_attempts: 3, on_max_attempts: "kill")
     fn empty(mut ctx: ObjectContext) fails { Error };
 }
 
@@ -42,6 +45,12 @@ test "derived layers stack into one manifest" {
         assert cart.handlers[0].doc == "Adds an item."
         assert cart.handlers[0].takes_input && !cart.handlers[1].takes_input && !cart.handlers[2].returns_output
         assert order.handlers[0].kind == .Run && order.handlers[1].kind == .SharedWorkflow
+        assert cart.settings == Settings { journal_retention: .Some(172_800_000) } && cart.handlers[0].settings == Settings {}
+        assert cart.handlers[2].settings == Settings { ingress_private: .Some(true), abort_timeout: .Some(1500), factor: .Some(1.5), max_attempts: .Some(3), on_max_attempts: "KILL" }
+        assert oldest_manifest_version([order.clone()]) == 2 && oldest_manifest_version([order.clone(), cart.clone()]) == 4
+        let json = manifest([cart], 5, 7)
+        assert json.contains("\"ty\":\"VIRTUAL_OBJECT\",\"journalRetention\":172800000,\"handlers\":[")
+        assert json.contains("\"output\":{},\"abortTimeout\":1500,\"ingressPrivate\":true,\"retryPolicyExponentiationFactor\":1.5,\"retryPolicyMaxAttempts\":3,\"retryPolicyOnMaxAttempts\":\"KILL\"}")
         assert manifest([order], 5, 7) == "{\"protocolMode\":\"BIDI_STREAM\",\"minProtocolVersion\":5,\"maxProtocolVersion\":7,\"services\":[{\"name\":\"Order\",\"ty\":\"WORKFLOW\",\"handlers\":[{\"name\":\"run\",\"ty\":\"WORKFLOW\",\"input\":{},\"output\":{}},{\"name\":\"status\",\"ty\":\"SHARED\",\"input\":{},\"output\":{\"contentType\":\"application/json\"}}]}]}"
     }
 }
@@ -52,11 +61,22 @@ test "derived targets carry the public names" {
     assert t.key == .Some("k1") && t.idempotency_key == .Some("once") && t.headers.len() == 1
 }
 
+test "only some targets name an invocation that already started" {
+    assert (try Order.Target.run("k").encode_started()) is .Ok(_)
+    assert (try Order.Target.status("k").encode_started()) is .Err(Error.Terminal { .. })
+    assert (try Order.Target.status("k").with_idempotency_key("once").encode_started()) is .Ok(_)
+}
+
+test "times" {
+    for (text, ms) in [("0s", 0u64), ("250ms", 250), ("90s", 90_000), ("5m", 300_000), ("2h", 7_200_000), ("7d", 604_800_000)] { assert duration_ms(text) == .Some(ms) }
+    for bad in ["", "5", "s", "1.5s", "-1s", "5 m", "5min", "999999999999d"] { assert duration_ms(bad) == .None }
+}
+
 test "discovery negotiates the newest shared manifest version" {
     let v = "application/vnd.restate.endpointmanifest.v"
-    assert manifest_version("${v}2+json, ${v}3+json") == .Some("${v}3+json")
-    assert manifest_version("${v}4+json") == .Some("${v}4+json")
-    assert manifest_version("") == .Some("${v}2+json")
+    assert manifest_version("${v}2+json, ${v}3+json") == .Some(3u32)
+    assert manifest_version("${v}4+json") == .Some(4u32)
+    assert manifest_version("") == .Some(4u32)
     assert manifest_version("application/json") == .None
 }
 
