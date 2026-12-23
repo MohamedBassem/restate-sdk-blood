@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New package tag (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+          - os: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: core
+      - run: ./scripts/ci-install-blood.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python3 scripts/forward.py --check
+      - run: ./scripts/build-core.sh
+      - run: blood pkg fetch
+      - run: blood test pkg/restate
+      - name: Install the tag in a standalone greeter
+        run: python3 scripts/release.py "$TAG" --test ${{ matrix.os }}
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.os }}
+          path: pkg/restate/lib/${{ matrix.os }}/librestate_blood_core.a
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: pkg/restate/lib
+      - name: Push the package tag without updating any branches
+        run: |
+          python3 scripts/release.py "$TAG" --output "$RUNNER_TEMP/package"
+          ref="refs/tags/$TAG"
+          git fetch --no-tags "$RUNNER_TEMP/package" "$ref:$ref"
+          git push origin "$ref:$ref"

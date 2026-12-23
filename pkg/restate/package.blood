@@ -1,6 +1,6 @@
 /// `restate`: durable services, virtual objects and workflows for Restate, in Blood.
 ///
-/// `lib/librestate_blood_core.a` comes from `scripts/build-core.sh`.
+/// Release tags include both archives. Source builds use `scripts/build-core.sh`.
 Package {
     name: "restate"
     deps: [
@@ -8,6 +8,8 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["rsb_*"]
-        common: Link { libs: ["restate_blood_core"], lib_dirs: ["lib"] }
+        common: Link { libs: ["restate_blood_core"] }
+        macos: Link { lib_dirs: ["lib/macos"] }
+        linux: Link { lib_dirs: ["lib/linux"] }
     }
 }

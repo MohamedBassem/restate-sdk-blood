@@ -34,9 +34,33 @@ fn main() fails { std.sys.IoError } {
 }
 ```
 
-## Run the example
+## Install in your own project
 
-You need Blood 0.0.19, a Rust toolchain and `restate-server`.
+Release tags include a static library for macOS arm64 and Linux x86-64 (glibc). You need Blood 0.0.19 and its usual native build tools. Rust is only needed when building the SDK from source.
+
+First, add these grants for the SDK's HTTP dependencies to your `workspace.blood`, or to `package.blood` for a standalone package. If you already have `grants`, append the four entries.
+
+```blood
+grants: [
+    Grant { via: ["restate", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { via: ["restate", "http", "schedule"], caps: [.Clock] }
+    Grant { via: ["restate", "http", "tls"], caps: [.Fs] }
+    Grant { via: ["restate", "http", "tls.io"], caps: [.Fs, .Net] }
+]
+```
+
+From your service's package directory, use a [published tag](https://github.com/MohamedBassem/restate-sdk-blood/tags). The example uses `v0.1.0` as a placeholder.
+
+```sh
+blood pkg add github:MohamedBassem/restate-sdk-blood@v0.1.0 \
+  --name restate --caps Clock,Fs,Net,Process,Random,Scheduler --allow-ffi
+```
+
+Commit the updated manifest and `package.lock`. On another machine, run `blood pkg fetch` and build your service as usual. Only the SDK needs FFI access.
+
+## Run the example from source
+
+In a checkout of `main`, you need Blood 0.0.19, a Rust toolchain and `restate-server`.
 
 ```sh
 blood pkg fetch                               # downloads Blood's HTTP package
@@ -51,7 +75,11 @@ curl localhost:8080/Greeter/greet --json '"Ann"'
 
 [`examples/signup`](examples/signup/main.blood) is a workflow that waits up to a day for a verification code.
 
-For your own service, copy `examples/greeter` and rename it. It has to be a member of this workspace, because Blood can't fetch the Rust archive as part of a Git dependency. Its `package.blood` needs `allow_ffi: true` on the `restate` dependency, and the services themselves don't need FFI rights.
+## Publish a package
+
+Run the [Release workflow](.github/workflows/release.yml) on `main` with a new tag such as `v0.1.0`. Each runner builds its Rust archive, tests the SDK, and installs a temporary Git tag into a standalone copy of the greeter. After both builds pass, the workflow pushes a single tag containing the Blood package at the root, both archives and the license. Its commit message records the source revision. The workflow leaves `main` untouched and refuses to replace an existing tag.
+
+To test an installation locally after `./scripts/build-core.sh`, run `python3 scripts/release.py v0.0.0 --test macos` on macOS arm64 or use `--test linux` on Linux x86-64. The test creates its tag in a temporary repository.
 
 ## Write handlers
 
