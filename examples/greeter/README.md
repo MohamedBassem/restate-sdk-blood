@@ -2,7 +2,7 @@
 
 This service calls a virtual object that counts greetings by name. The example directory contains the whole project, including the SDK dependency and lockfile.
 
-Use Blood 0.0.19 on macOS arm64 or Linux x86-64 (glibc). Start a local `restate-server`, then run these commands from this directory in another terminal.
+Use Blood 0.0.25 on macOS arm64 or Linux x86-64 (glibc). Start a local `restate-server`, then run these commands from this directory in another terminal.
 
 ```sh
 blood pkg fetch

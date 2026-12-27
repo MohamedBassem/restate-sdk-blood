@@ -2,7 +2,7 @@
 
 This workflow prints a verification code and waits up to a day for the user to enter it. The example directory contains the whole project, including the SDK dependency and lockfile.
 
-Use Blood 0.0.19 on macOS arm64 or Linux x86-64 (glibc). Start a local `restate-server`, then run these commands from this directory in another terminal.
+Use Blood 0.0.25 on macOS arm64 or Linux x86-64 (glibc). Start a local `restate-server`, then run these commands from this directory in another terminal.
 
 ```sh
 blood pkg fetch

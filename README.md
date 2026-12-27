@@ -4,7 +4,7 @@ Write [Restate](https://restate.dev) services, virtual objects and workflows in 
 
 The protocol work happens in [`restate-sdk-shared-core`](https://github.com/restatedev/sdk-shared-core), the Rust state machine behind Restate's Python, Rust and other SDKs. This repository adds a small C interface to it, and a Blood package with the durable calls, an HTTP/2 server and a derive.
 
-This is an experiment on a pre-alpha language. It works with Blood 0.0.19, shared core 9.0.0 and Restate server 1.8.1, on macOS arm64 and on Linux. I haven't tried anything else.
+This is an experiment on a pre-alpha language. It works with Blood 0.0.25, shared core 9.0.0 and Restate server 1.8.1, on macOS arm64 and on Linux. I haven't tried anything else.
 
 ```blood
 namespace greeter
@@ -36,7 +36,7 @@ fn main() fails { std.sys.IoError } {
 
 ## Run an example
 
-Copy [greeter](examples/greeter) or [signup](examples/signup) into your own project directory, or run it in place. Each is a standalone Blood package with its own grants and lockfile, pinned to [v0.1.0](https://github.com/MohamedBassem/restate-sdk-blood/releases/tag/v0.1.0). You need Blood 0.0.19 and its native build tools on macOS arm64 or Linux x86-64 (glibc). The SDK includes the compiled Rust library.
+Copy [greeter](examples/greeter) or [signup](examples/signup) into your own project directory, or run it in place. Each is a standalone Blood package with its own grants and lockfile, pinned to [v0.1.0](https://github.com/MohamedBassem/restate-sdk-blood/releases/tag/v0.1.0). You need Blood 0.0.25 and its native build tools on macOS arm64 or Linux x86-64 (glibc). The SDK includes the compiled Rust library.
 
 To try the greeter from a checkout, run these commands in one terminal with a local Restate server running.
 
@@ -59,7 +59,7 @@ The [signup workflow](examples/signup) prints a verification code and waits up t
 
 ## Install in your own project
 
-Release tags include a static library for macOS arm64 and Linux x86-64 (glibc). You need Blood 0.0.19 and its usual native build tools. Rust is only needed when building the SDK from source.
+Release tags include a static library for macOS arm64 and Linux x86-64 (glibc). You need Blood 0.0.25 and its usual native build tools. Rust is only needed when building the SDK from source.
 
 First, add these grants for the SDK's HTTP dependencies to your `workspace.blood`, or to `package.blood` for a standalone package. If you already have `grants`, append the four entries.
 
@@ -304,7 +304,7 @@ try { ctx.call(Payments.Request.charge(order))? } catch {
 - **A trap kills the process.** Blood can't catch an out-of-bounds index or an integer overflow, so one bad handler takes down every invocation in the process. Restate retries them once something restarts it. Run it under a supervisor.
 - **An active attempt holds a thread.** Blood's thread pool stops growing at about 256, or 16 per CPU if that is more, and connections need some of them too. When they run out, the attempt that has waited longest for Restate suspends to make room, and replays later. Work inside a `run` can't make room, so many slow ones at once hold everything else up.
 - **About 1,800 active attempts per process.** A connection holds a thread as well, and Restate puts at most 16 attempts on one unless you raise `http2-streams-per-connection-limit`. Connections get half of the threads. The endpoint refuses any more, and Restate retries.
-- **No closures in a layer op that returns `str`.** Blood 0.0.19 refuses them with "a closure is second-class". Move the body to a plain function that `needs { restate.Runtime }` and call that. [`e2e/main.blood`](e2e/main.blood) does this in `gives_up`.
+- **No closures in a layer op that returns `str`.** Blood 0.0.25 refuses them as an "unsupported closure". Move the body to a plain function that `needs { restate.Runtime }` and call that. [`e2e/main.blood`](e2e/main.blood) does this in `gives_up`.
 - **Cleartext HTTP/2 only.** Put a proxy in front for TLS. There is no HTTP/1.1 and no Lambda support.
 - **JSON only.** Discovery doesn't include JSON schemas, so the Restate UI can't show the shape of your inputs.
 
