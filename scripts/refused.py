@@ -87,7 +87,7 @@ SERVICES = [  # (source, what the refusal must say, or None if it must compile)
     (PROBE + client("WorkflowContext", "let n: str = ctx.call(Probe.Request.double(1))?"), "type_mismatch"),
     (PROBE + client("Context", 'let f = ctx.signal<str>("ready")?; let _ = ctx.id_of(f)?'), "trait_impl"),
     (PROBE + client("ObjectContext", "let c = ctx.start_call(Probe.Request.double(1))?; let n: str = ctx.wait(move c)?"), "type_mismatch"),
-    (PROBE + client("ObjectContext", "ctx.base.sleep(std.time.millis(1))?"), "sealed_field_write"),
+    (PROBE + client("ObjectContext", "ctx.base.sleep(std.time.millis(1))?"), "sealed_field_read"),
     (OUTSIDE % """let n: i64 = restate.Ingress.call(Probe.Request.double(1))?
     restate.Ingress.call(Probe.Request.ping())?
     let sent = restate.Ingress.send(Probe.Request.double(n))?
@@ -152,7 +152,8 @@ def main():
     refused = {int(i): why for why, i in re.findall(r"rejected (\w+): .*\(app\.f(\d+)\)", out)}
     for i, (context, statement, allowed) in enumerate(cases):
         # `key` finds an unrelated std function on the plain context, hence the arity error.
-        good = i not in refused if allowed else refused.get(i) in ("dot_call", "argument_arity_mismatch")
+        # Reaching past a keyed context through its private `base` is refused at the read.
+        good = i not in refused if allowed else refused.get(i) in ("dot_call", "argument_arity_mismatch", "sealed_field_read")
         if not good:
             failed += 1
             print(f"FAIL  {context}: `{statement}` should {'compile' if allowed else 'be refused'}, got {refused.get(i)}")
